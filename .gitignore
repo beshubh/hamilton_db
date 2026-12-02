@@ -31,3 +31,4 @@ __pycache__/
 *.meta
 *.log
 .plans/
+*.log.*

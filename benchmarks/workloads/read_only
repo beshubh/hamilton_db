@@ -1,0 +1,14 @@
+# 100% point reads: the read ceiling
+workload=core
+fieldcount=10
+fieldlength=100
+readallfields=true
+writeallfields=false
+requestdistribution=zipfian
+# runs are bounded by time (client.sh stops them with SIGINT), not by count
+operationcount=2000000000
+readproportion=1
+updateproportion=0
+insertproportion=0
+scanproportion=0
+readmodifywriteproportion=0

@@ -1,0 +1,14 @@
+# 80% point reads, 20% single-row updates
+workload=core
+fieldcount=10
+fieldlength=100
+readallfields=true
+writeallfields=false
+requestdistribution=zipfian
+# runs are bounded by time (client.sh stops them with SIGINT), not by count
+operationcount=2000000000
+readproportion=0.8
+updateproportion=0.2
+insertproportion=0
+scanproportion=0
+readmodifywriteproportion=0

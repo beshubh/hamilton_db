@@ -1,0 +1,14 @@
+# 100% single-row inserts; client.sh gives each run its own key range
+workload=core
+fieldcount=10
+fieldlength=100
+readallfields=true
+writeallfields=false
+requestdistribution=uniform
+# runs are bounded by time (client.sh stops them with SIGINT), not by count
+operationcount=2000000000
+readproportion=0
+updateproportion=0
+insertproportion=1
+scanproportion=0
+readmodifywriteproportion=0
