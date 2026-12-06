@@ -3,7 +3,6 @@
   "compatibility_date": "2026-12-01",
   "assets": {
     "directory": "./public"
-  }
-  // Attach the domain once it's known:
-  // "routes": [{ "pattern": "example.com", "custom_domain": true }]
+  },
+  "routes": [{ "pattern": "hamilton.funlabs.systems", "custom_domain": true }]
 }
