@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/hamiltondb-logo-dark.svg">
-    <img src="assets/brand/hamiltondb-logo-light.svg" alt="HamiltonDB" width="420">
+    <img src="assets/brand/hamiltondb-logo-light.svg" alt="hamilton_db" width="560">
   </picture>
 </p>
 
