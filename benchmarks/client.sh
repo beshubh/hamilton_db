@@ -59,12 +59,19 @@ record() { # kind suite threads param start end file
 }
 
 # go-ycsb has no time limit, but on SIGINT it stops and prints the summary.
+# A second SIGINT makes it exit without one, so send exactly one ourselves:
+# some `timeout` builds (uutils) signal twice and SIGKILL right after.
 ycsb() { # secs outfile ycsb-args...
-    local secs=$1 file=$2
+    local secs=$1 file=$2 pid watchdog rc=0
     shift 2
     # shellcheck disable=SC2046
-    timeout --signal=INT --kill-after=60 "$secs" "$YCSB" "$@" $(ycsb_conn) -p outputstyle=json \
-        > "$file" 2>&1 || [ $? -eq 124 ] || { tail -5 "$file" >&2; die "go-ycsb failed, see $file"; }
+    "$YCSB" "$@" $(ycsb_conn) -p outputstyle=json > "$file" 2>&1 &
+    pid=$!
+    ( sleep "$secs"; kill -INT "$pid"; sleep 60; kill -KILL "$pid" ) 2> /dev/null &
+    watchdog=$!
+    wait "$pid" || rc=$?
+    kill "$watchdog" 2> /dev/null || true
+    [ "$rc" -eq 0 ] || { tail -5 "$file" >&2; die "go-ycsb failed (exit $rc), see $file"; }
 }
 
 cmd_setup() {
