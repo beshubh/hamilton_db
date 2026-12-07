@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::mem;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -64,6 +65,9 @@ struct Shared {
     /// another pass still collecting garbage on them.
     deferring: RwLock<()>,
     passes: Mutex<Passes>,
+    /// Set from a commit's request for a pass until that pass begins, so
+    /// that a busy server wakes the collector once per pass, not per commit.
+    nudged: AtomicBool,
     /// Wakes the collector when a pass is requested or it should stop.
     wake: Condvar,
     /// Wakes `wait_for_gc` callers when a pass finishes.
@@ -96,6 +100,7 @@ impl TransactionManager {
             garbage: Mutex::new(BTreeMap::new()),
             deferring: RwLock::new(()),
             passes: Mutex::new(Passes::default()),
+            nudged: AtomicBool::new(false),
             wake: Condvar::new(),
             finished: Condvar::new(),
         });
@@ -276,16 +281,17 @@ impl TransactionManager {
             deferred: mem::take(&mut garbage.deferred),
             ..Garbage::default()
         };
-        let newest = self.shared.watermark.next() - 1;
-        let mut queue = self.shared.garbage.lock();
-        for (tid, garbage) in [(txn.tid(), garbage), (newest, built)] {
-            if !garbage.is_empty() {
-                queue.entry(tid).or_default().append(garbage);
+        if !garbage.is_empty() || !built.is_empty() {
+            let newest = self.shared.watermark.next() - 1;
+            let mut queue = self.shared.garbage.lock();
+            for (tid, garbage) in [(txn.tid(), garbage), (newest, built)] {
+                if !garbage.is_empty() {
+                    queue.entry(tid).or_default().append(garbage);
+                }
             }
         }
-        drop(queue);
         self.shared.watermark.end(txn.tid());
-        drop(self.shared.request_pass());
+        self.shared.nudge();
         Ok(())
     }
 }
@@ -310,6 +316,13 @@ impl Shared {
         passes
     }
 
+    /// Asks for a pass unless one asked for is yet to begin.
+    fn nudge(&self) {
+        if !self.nudged.swap(true, Ordering::AcqRel) {
+            drop(self.request_pass());
+        }
+    }
+
     /// The collector thread: one pass for every batch of requests, until
     /// asked to stop with none left owed.
     fn run_collector(&self) {
@@ -322,6 +335,7 @@ impl Shared {
                 return;
             }
             let began_at = passes.requested;
+            self.nudged.store(false, Ordering::Release);
             // The transaction that asked has ended; a tuple that fails to be
             // reclaimed only wastes space.
             MutexGuard::unlocked(&mut passes, || {
