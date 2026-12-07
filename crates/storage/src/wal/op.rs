@@ -12,6 +12,7 @@
 //! HeapMarkDead  7 | slot u16
 //! LeafInsert    8 | num_tombs u16 | index u16 | tomb u16 | page_id i32 | slot u16 | len u16 | key
 //! LeafRemove    9 | num_tombs u16 | index u16
+//! HeapPatch    10 | slot u16 | meta | at u16 | len u16 | bytes
 //!
 //! meta: ts u64 | undo_ptr u64 | flags u8 (1: deleted, 2: has nulls)
 //! ```
@@ -57,6 +58,15 @@ pub enum PageOp<'a> {
         slot: SlotId,
         meta: TupleMeta,
     },
+    /// Sets a tuple's meta and the payload bytes from `at`, as
+    /// `TablePage::patch` does: an update that keeps the tuple's length
+    /// logs only the bytes it changed.
+    HeapPatch {
+        slot: SlotId,
+        meta: TupleMeta,
+        at: usize,
+        bytes: &'a [u8],
+    },
     /// Commits the tuple in `slot`, as `TablePage::stamp` does.
     HeapStamp {
         slot: SlotId,
@@ -91,6 +101,7 @@ const HEAP_STAMP: u8 = 6;
 const HEAP_MARK_DEAD: u8 = 7;
 const LEAF_INSERT: u8 = 8;
 const LEAF_REMOVE: u8 = 9;
+const HEAP_PATCH: u8 = 10;
 
 const NO_TOMB: u16 = u16::MAX;
 const DELETED: u8 = 1;
@@ -121,6 +132,12 @@ impl<'a> PageOp<'a> {
                 padded_to,
             } => TablePage::new(data)?.update(slot, &meta, payload, padded_to),
             Self::HeapSetMeta { slot, meta } => TablePage::new(data)?.update_meta(slot, &meta),
+            Self::HeapPatch {
+                slot,
+                meta,
+                at,
+                bytes,
+            } => TablePage::new(data)?.patch(slot, &meta, at, bytes),
             Self::HeapStamp { slot, keep_len } => TablePage::new(data)?.stamp(slot, keep_len),
             Self::HeapMarkDead { slot } => TablePage::new(data)?.mark_dead(slot),
             Self::LeafInsert {
@@ -176,6 +193,19 @@ impl<'a> PageOp<'a> {
                 buf.push(HEAP_SET_META);
                 buf.extend_from_slice(&slot.to_le_bytes());
                 encode_meta(buf, &meta);
+            }
+            Self::HeapPatch {
+                slot,
+                meta,
+                at,
+                bytes,
+            } => {
+                buf.push(HEAP_PATCH);
+                buf.extend_from_slice(&slot.to_le_bytes());
+                encode_meta(buf, &meta);
+                buf.extend_from_slice(&u16_of(at).to_le_bytes());
+                buf.extend_from_slice(&u16_of(bytes.len()).to_le_bytes());
+                buf.extend_from_slice(bytes);
             }
             Self::HeapStamp { slot, keep_len } => {
                 buf.push(HEAP_STAMP);
@@ -243,6 +273,16 @@ impl<'a> PageOp<'a> {
                 slot: r.u16()?,
                 meta: r.meta()?,
             },
+            HEAP_PATCH => {
+                let (slot, meta, at) = (r.u16()?, r.meta()?, r.u16()?.into());
+                let len = r.u16()?.into();
+                Self::HeapPatch {
+                    slot,
+                    meta,
+                    at,
+                    bytes: r.bytes(len)?,
+                }
+            }
             HEAP_STAMP => Self::HeapStamp {
                 slot: r.u16()?,
                 keep_len: r.u16()?.into(),

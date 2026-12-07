@@ -478,7 +478,7 @@ impl MtrPage<'_> {
         let (slot, keep_len) = match *op {
             PageOp::HeapInsert { slot, payload, .. }
             | PageOp::HeapSetTuple { slot, payload, .. } => (slot, Some(payload.len())),
-            PageOp::HeapSetMeta { slot, .. } => (slot, None),
+            PageOp::HeapSetMeta { slot, .. } | PageOp::HeapPatch { slot, .. } => (slot, None),
             _ => return Ok(()),
         };
         let page = TablePage::new(self.data())?;
@@ -487,6 +487,13 @@ impl MtrPage<'_> {
             PageOp::HeapSetTuple { .. } => {
                 let (meta, payload) = page.get(slot)?;
                 Before::Tuple { meta, payload }
+            }
+            PageOp::HeapPatch { at, bytes, .. } => {
+                let (meta, payload) = page.get(slot)?;
+                let bytes = payload
+                    .get(at..at + bytes.len())
+                    .ok_or(StorageError::InvalidSlot(slot))?;
+                Before::Patch { meta, at, bytes }
             }
             _ => Before::Meta(page.get(slot)?.0),
         };

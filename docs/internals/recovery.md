@@ -42,7 +42,7 @@ Nothing is logged at the SQL level. No record ever says "UPDATE users SET ...". 
 
 The ops are the `PageOp` enum in [`op.rs`](../../crates/storage/src/wal/op.rs):
 
-- table pages: `HeapInit`, `HeapSetNext`, `HeapInsert`, `HeapSetTuple`, `HeapSetMeta`, `HeapStamp`, `HeapMarkDead`;
+- table pages: `HeapInit`, `HeapSetNext`, `HeapInsert`, `HeapSetTuple`, `HeapPatch`, `HeapSetMeta`, `HeapStamp`, `HeapMarkDead`;
 - B+ tree leaves: `LeafInsert`, `LeafRemove`.
 
 Each op is a few bytes plus the tuple or key it carries. A full image is about 4 KiB.
@@ -116,7 +116,7 @@ If page 5 had last been written to disk before this change, its part of record 1
 
 ### UPDATE
 
-An update overwrites the row in place with `HeapSetTuple`, and pushes the old version onto the in-memory version chain. The `Update` record's undo is `Before::Tuple`, the slot's old meta and bytes. While the transaction runs, the slot keeps at least the old row's length (`padded_to`), so undo always fits back in place. The `HeapStamp` at commit trims the padding. If the new row does not fit on the page, the update becomes a delete plus an insert at a new rid.
+An update overwrites the row in place with `HeapSetTuple`, and pushes the old version onto the in-memory version chain. The `Update` record's undo is `Before::Tuple`, the slot's old meta and bytes. When the new row is as long as the slot, the update is a `HeapPatch` of only the changed byte range instead, and its undo, `Before::Patch`, keeps only the old bytes of that range. While the transaction runs, the slot keeps at least the old row's length (`padded_to`), so undo always fits back in place. The `HeapStamp` at commit trims the padding. If the new row does not fit on the page, the update becomes a delete plus an insert at a new rid.
 
 If the update changes an indexed key, the new key gets a new entry, logged like the insert above. The old entry is not removed by the transaction. Readers of older versions may still need it, so garbage collection removes it later in a `System` record.
 

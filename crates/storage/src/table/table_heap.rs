@@ -292,12 +292,33 @@ impl TableHeap {
             is_deleted: false,
             has_nulls: new_values.iter().any(|value| matches!(value, Value::Null)),
         };
-        guard.apply(PageOp::HeapSetTuple {
-            slot: rid.slot,
-            meta,
-            payload: new.data(),
-            padded_to,
-        })
+        // A same-length version logs, and keeps for undo, only the bytes
+        // that changed, not two whole tuples.
+        let changed = (old.data().iter().zip(new.data()))
+            .position(|(a, b)| a != b)
+            .map(|first| {
+                let last = (old.data().iter().zip(new.data()))
+                    .rposition(|(a, b)| a != b)
+                    .expect("a first difference has a last");
+                first..last + 1
+            })
+            .unwrap_or(0..0);
+        let op = if old.len() == new.len() && padded_to == new.len() {
+            PageOp::HeapPatch {
+                slot: rid.slot,
+                meta,
+                at: changed.start,
+                bytes: &new.data()[changed],
+            }
+        } else {
+            PageOp::HeapSetTuple {
+                slot: rid.slot,
+                meta,
+                payload: new.data(),
+                padded_to,
+            }
+        };
+        guard.apply(op)
     }
 
     /// Marks the tuple at `rid` deleted as of `ts`, logged as `by`'s write.

@@ -282,6 +282,13 @@ pub enum Before<'a> {
     Meta(TupleMeta),
     /// The tuple's meta and stored payload, padding included.
     Tuple { meta: TupleMeta, payload: &'a [u8] },
+    /// The tuple's meta and the payload bytes from `at` that a patch
+    /// overwrote.
+    Patch {
+        meta: TupleMeta,
+        at: usize,
+        bytes: &'a [u8],
+    },
 }
 
 const UNDO_HEAP: u8 = 1;
@@ -292,6 +299,7 @@ const UNDO_DROP: u8 = 5;
 const BEFORE_INSERTED: u8 = 1;
 const BEFORE_META: u8 = 2;
 const BEFORE_TUPLE: u8 = 3;
+const BEFORE_PATCH: u8 = 4;
 const KEEP_ALL: u16 = u16::MAX;
 
 impl<'a> Undo<'a> {
@@ -305,6 +313,7 @@ impl<'a> Undo<'a> {
     /// drop          5 | num_heaps u16 | num_trees u16 | page_id i32 * (num_heaps + num_trees)
     ///
     /// before: 1 (inserted) | 2 meta | 3 meta len u16 payload
+    ///         | 4 meta at u16 len u16 bytes
     /// ```
     ///
     /// `keep_len` is `u16::MAX` for `None`.
@@ -332,6 +341,13 @@ impl<'a> Undo<'a> {
                         encode_meta(buf, &meta);
                         buf.extend_from_slice(&u16_of(payload.len()).to_le_bytes());
                         buf.extend_from_slice(payload);
+                    }
+                    Before::Patch { meta, at, bytes } => {
+                        buf.push(BEFORE_PATCH);
+                        encode_meta(buf, &meta);
+                        buf.extend_from_slice(&u16_of(at).to_le_bytes());
+                        buf.extend_from_slice(&u16_of(bytes.len()).to_le_bytes());
+                        buf.extend_from_slice(bytes);
                     }
                 }
             }
@@ -432,6 +448,15 @@ impl<'a> Undo<'a> {
                         Before::Tuple {
                             meta,
                             payload: r.bytes(len)?,
+                        }
+                    }
+                    BEFORE_PATCH => {
+                        let (meta, at) = (r.meta()?, r.u16()?.into());
+                        let len = r.u16()?.into();
+                        Before::Patch {
+                            meta,
+                            at,
+                            bytes: r.bytes(len)?,
                         }
                     }
                     other => return Err(corrupt_undo(other)),
