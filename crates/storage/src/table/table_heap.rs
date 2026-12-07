@@ -1,10 +1,12 @@
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{
     INVALID_PAGE_ID, PageId, Rid, Schema, SlotId, TXN_UNCOMMITTED_BIT, Tuple, TxnId, Value,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
+use smallvec::SmallVec;
 
 use crate::buffer::arc_replacer::AccessType;
 use crate::buffer::buffer_pool_manager::BufferPoolManager;
@@ -38,12 +40,49 @@ use crate::wal::op::PageOp;
 /// `InvalidSlot`.
 ///
 /// Each operation latches only the pages it touches, and changes them
-/// through one mini-transaction. Inserts also take `last_page_id`'s mutex, so
-/// that two inserts never both append a new page to the end of the list.
+/// through one mini-transaction. Inserts fill up to `INSERT_SLOTS` pages at
+/// once, so concurrent inserts don't queue on one page: each takes an insert
+/// slot's mutex and writes into that slot's page. A slot whose page is full
+/// appends a new page under `last_page_id`'s mutex. That mutex is never
+/// waited for while holding a page latch, since its holder latches the last
+/// page, which may be another slot's.
 pub struct TableHeap {
     bpm: Arc<BufferPoolManager>,
     first_page_id: PageId,
     last_page_id: Mutex<PageId>,
+    /// The page each insert slot fills. A slot only moves on to a page it
+    /// appends.
+    insert_pages: [Mutex<PageId>; INSERT_SLOTS],
+}
+
+const INSERT_SLOTS: usize = 16;
+
+static NEXT_HOME_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// The insert slot this thread tries first, so threads spread over the
+    /// slots and a lone thread fills one page at a time.
+    static HOME_SLOT: usize = NEXT_HOME_SLOT.fetch_add(1, Ordering::Relaxed) % INSERT_SLOTS;
+}
+
+/// Where a scan of a heap stops: after `last_page_id`, and on each page an
+/// insert slot was filling, before the slots filled after the scan started.
+pub(crate) struct ScanEnd {
+    last_page_id: PageId,
+    filling: SmallVec<[(PageId, SlotId); INSERT_SLOTS]>,
+}
+
+impl ScanEnd {
+    pub(crate) fn is_last(&self, page_id: PageId) -> bool {
+        page_id == self.last_page_id
+    }
+
+    /// The first slot of `page_id` the scan must not read.
+    pub(crate) fn end_slot(&self, page_id: PageId) -> SlotId {
+        (self.filling.iter())
+            .find(|&&(filling, _)| filling == page_id)
+            .map_or(SlotId::MAX, |&(_, slot_count)| slot_count)
+    }
 }
 
 impl TableHeap {
@@ -55,11 +94,7 @@ impl TableHeap {
             page.apply(PageOp::HeapInit)?;
             page.page_id()
         };
-        Ok(Self {
-            bpm,
-            first_page_id: page_id,
-            last_page_id: Mutex::new(page_id),
-        })
+        Ok(Self::with_last_page(bpm, page_id, page_id))
     }
 
     /// Opens an existing table, walking its page list to find the last page.
@@ -73,11 +108,16 @@ impl TableHeap {
             }
             last = next;
         }
-        Ok(Self {
+        Ok(Self::with_last_page(bpm, first_page_id, last))
+    }
+
+    fn with_last_page(bpm: Arc<BufferPoolManager>, first_page_id: PageId, last: PageId) -> Self {
+        Self {
             bpm,
             first_page_id,
             last_page_id: Mutex::new(last),
-        })
+            insert_pages: std::array::from_fn(|_| Mutex::new(last)),
+        }
     }
 
     pub fn first_page_id(&self) -> PageId {
@@ -89,33 +129,48 @@ impl TableHeap {
         page_ids(&self.bpm, self.first_page_id)
     }
 
-    /// Appends a tuple to the last page, starting a new page when that one is
-    /// full, and returns where it went. The insert is logged as `by`'s.
+    /// Adds a tuple to an insert slot's page, appending a new page for the
+    /// slot when that one is full, and returns where it went. The insert is
+    /// logged as `by`'s.
     pub fn insert(&self, by: Logged<'_>, meta: &TupleMeta, tuple: &Tuple) -> Result<Rid> {
-        let mut last_page_id = self.last_page_id.lock();
+        let mut page_id = self.insert_slot();
         let mtr = self.bpm.mtr(by);
-        let mut guard = mtr.write_page(*last_page_id)?;
         let insert = |slot| PageOp::HeapInsert {
             slot,
             meta: *meta,
             payload: tuple.data(),
         };
-        let slot = TablePage::new(guard.data())?.insert_slot();
-        match guard.apply(insert(slot)) {
-            Ok(()) => return Ok(Rid::new(*last_page_id, slot)),
-            Err(StorageError::PageFull) => {}
-            Err(e) => return Err(e),
+        {
+            let mut guard = mtr.write_page(*page_id)?;
+            let slot = TablePage::new(guard.data())?.insert_slot();
+            match guard.apply(insert(slot)) {
+                Ok(()) => return Ok(Rid::new(*page_id, slot)),
+                Err(StorageError::PageFull) => {}
+                Err(e) => return Err(e),
+            }
         }
 
+        let mut last_page_id = self.last_page_id.lock();
+        let mut last = mtr.write_page(*last_page_id)?;
         // The new page is unreachable until it is linked in, so latching it
-        // while still holding the old last page cannot deadlock.
+        // while holding the last page cannot deadlock.
         let mut new_guard = mtr.new_page()?;
         let new_page_id = new_guard.page_id();
         new_guard.apply(PageOp::HeapInit)?;
         new_guard.apply(insert(0))?;
-        guard.apply(PageOp::HeapSetNext { next: new_page_id })?;
+        last.apply(PageOp::HeapSetNext { next: new_page_id })?;
         *last_page_id = new_page_id;
+        *page_id = new_page_id;
         Ok(Rid::new(new_page_id, 0))
+    }
+
+    /// Locks this thread's home insert slot, or the first free one after it,
+    /// waiting for the home slot only if all are taken.
+    fn insert_slot(&self) -> MutexGuard<'_, PageId> {
+        let home = HOME_SLOT.with(|&home| home);
+        (0..INSERT_SLOTS)
+            .find_map(|i| self.insert_pages[(home + i) % INSERT_SLOTS].try_lock())
+            .unwrap_or_else(|| self.insert_pages[home].lock())
     }
 
     /// The tuple at `rid`, copied out of the page and carrying `rid`. Deleted
@@ -407,15 +462,27 @@ impl TableHeap {
         TableIterator::new(self)
     }
 
-    /// The last page and its slot count, read together so no insert can
-    /// land between the two.
-    pub(crate) fn end(&self) -> Result<(PageId, SlotId)> {
-        let last_page_id = self.last_page_id.lock();
-        let guard = self
-            .bpm
-            .checked_read_page(*last_page_id, AccessType::Scan)?;
-        let slot_count = TablePage::new(guard.get_data())?.slot_count();
-        Ok((*last_page_id, slot_count))
+    /// Where a scan starting now stops, so that it sees no row inserted
+    /// after this returns.
+    ///
+    /// The last page is read first: a slot moves on only to a page appended
+    /// after it, beyond the scan. Any other page that takes inserts later is
+    /// held by a slot now, and is cut off at its slot count.
+    pub(crate) fn end(&self) -> Result<ScanEnd> {
+        let last_page_id = *self.last_page_id.lock();
+        let mut filling = SmallVec::new();
+        for slot in &self.insert_pages {
+            let page_id = *slot.lock();
+            if filling.iter().any(|&(filling, _)| filling == page_id) {
+                continue;
+            }
+            let guard = self.bpm.checked_read_page(page_id, AccessType::Scan)?;
+            filling.push((page_id, TablePage::new(guard.get_data())?.slot_count()));
+        }
+        Ok(ScanEnd {
+            last_page_id,
+            filling,
+        })
     }
 
     pub(crate) fn bpm(&self) -> &Arc<BufferPoolManager> {

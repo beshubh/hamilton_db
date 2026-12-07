@@ -2,13 +2,13 @@ use std::collections::VecDeque;
 
 use std::sync::Arc;
 
-use common::{INVALID_PAGE_ID, PageId, Rid, Schema, SlotId, TXN_UNCOMMITTED_BIT, Tuple};
+use common::{INVALID_PAGE_ID, PageId, Rid, Schema, TXN_UNCOMMITTED_BIT, Tuple};
 
 use crate::buffer::arc_replacer::AccessType;
 use crate::buffer::buffer_pool_manager::BufferPoolManager;
 use crate::concurrency::read_ts::ReadTimestamps;
 use crate::error::Result;
-use crate::table::table_heap::TableHeap;
+use crate::table::table_heap::{ScanEnd, TableHeap};
 use crate::table::table_page::{TablePage, TupleMeta};
 use crate::table::undo_log::{self, UndoLog};
 
@@ -40,21 +40,17 @@ pub struct TableIterator {
     bpm: Arc<BufferPoolManager>,
     /// The next page to read, or `INVALID_PAGE_ID` once the scan is done.
     next_page_id: PageId,
-    last_page_id: PageId,
-    /// Slots at or past this on the last page were filled after the scan
-    /// started.
-    last_slot_count: SlotId,
+    end: ScanEnd,
     rows: VecDeque<TableRow>,
 }
 
 impl TableIterator {
     pub(crate) fn new(heap: &TableHeap) -> Result<Self> {
-        let (last_page_id, last_slot_count) = heap.end()?;
+        let end = heap.end()?;
         Ok(Self {
             bpm: Arc::clone(heap.bpm()),
             next_page_id: heap.first_page_id(),
-            last_page_id,
-            last_slot_count,
+            end,
             rows: VecDeque::new(),
         })
     }
@@ -176,12 +172,8 @@ impl TableIterator {
     ) -> Result<(usize, bool)> {
         let guard = self.bpm.checked_read_page(page_id, AccessType::Scan)?;
         let page = TablePage::new(guard.get_data())?;
-        let is_last = page_id == self.last_page_id;
-        let end = if is_last {
-            self.last_slot_count
-        } else {
-            SlotId::MAX
-        };
+        let is_last = self.end.is_last(page_id);
+        let end = self.end.end_slot(page_id);
         let mut heads = 0;
         let mut resolve = false;
         for (slot, meta, payload) in page.iter().take_while(|&(slot, _, _)| slot < end) {
@@ -230,12 +222,8 @@ impl TableIterator {
         let page_id = self.next_page_id;
         let guard = self.bpm.checked_read_page(page_id, AccessType::Scan)?;
         let page = TablePage::new(guard.get_data())?;
-        let is_last = page_id == self.last_page_id;
-        let end = if is_last {
-            self.last_slot_count
-        } else {
-            SlotId::MAX
-        };
+        let is_last = self.end.is_last(page_id);
+        let end = self.end.end_slot(page_id);
         let rows: Vec<TableRow> = page
             .iter()
             .take_while(|&(slot, _, _)| slot < end)
@@ -401,5 +389,32 @@ mod tests {
         }
         assert_eq!(seen, 40);
         assert_eq!(heap.iter().unwrap().count(), 80);
+    }
+
+    #[test]
+    fn rows_inserted_into_any_slot_after_creation_are_not_seen() {
+        let (_dir, bpm) = setup(64);
+        let heap = TableHeap::create(bpm).unwrap();
+        let insert_from_threads = |threads: u8| {
+            std::thread::scope(|s| {
+                for t in 0..threads {
+                    let heap = &heap;
+                    s.spawn(move || {
+                        for i in 0..100u8 {
+                            heap.insert(Logged::System, &TupleMeta::new(1), &tuple([t, i]))
+                                .unwrap();
+                        }
+                    });
+                }
+            })
+        };
+        // Enough rows that the slots move on to pages of their own.
+        for _ in 0..20 {
+            insert_from_threads(8);
+        }
+        let iter = heap.iter().unwrap();
+        insert_from_threads(8);
+        assert_eq!(iter.count(), 20 * 8 * 100);
+        assert_eq!(heap.iter().unwrap().count(), 21 * 8 * 100);
     }
 }

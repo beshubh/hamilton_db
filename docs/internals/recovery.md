@@ -69,7 +69,7 @@ There are seven kinds of record:
 | `System` | A change that belongs to no transaction: garbage collection, a sequence logging ahead, an index build's entries | No | page changes |
 | `Commit`, `Abort`, `End` | Transaction status | | empty |
 
-**A record is not "a row record" or "a page record".** It is one atomic change, which may touch several pages. Inside the record, each page is described either by its ops (row-level) or by a full image (page-level). For example, an insert that fills a page and starts a new one writes one record covering two pages: `HeapSetNext` on the old page, and `HeapInit` + `HeapInsert` on the new one. A record is in the log whole or not at all, so recovery never sees half of a change.
+**A record is not "a row record" or "a page record".** It is one atomic change, which may touch several pages. Inside the record, each page is described either by its ops (row-level) or by a full image (page-level). For example, an insert that finds its page full and starts a new one writes one record covering two pages: `HeapSetNext` on the table's last page (not necessarily the full one: inserts fill several pages at once), and `HeapInit` + `HeapInsert` on the new one. A record is in the log whole or not at all, so recovery never sees half of a change.
 
 ## Mini-transactions: how a page change becomes a record
 
