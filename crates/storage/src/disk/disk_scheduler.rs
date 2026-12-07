@@ -6,7 +6,7 @@ use common::PageId;
 
 use crate::disk::disk_manager::DiskManager;
 use crate::error::{Result, StorageError};
-use crate::page::{PAGE_SIZE, PageData};
+use crate::page::{IoPage, PageData};
 
 /// A unit of work for the background worker. Each request carries the sending
 /// half of a one-shot channel that the worker uses to report the result.
@@ -135,7 +135,7 @@ fn run_worker(disk_manager: &DiskManager, receiver: Receiver<DiskRequest>) {
         // The caller may have dropped its future; that is not an error.
         match request {
             DiskRequest::Read { page_id, done } => {
-                let mut data: PageData = Box::new([0u8; PAGE_SIZE]);
+                let mut data = IoPage::zeroed();
                 let result = disk_manager.read_page(page_id, &mut data).map(|()| data);
                 let _ = done.send(result);
             }
@@ -157,6 +157,7 @@ fn run_worker(disk_manager: &DiskManager, receiver: Receiver<DiskRequest>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page::PAGE_SIZE;
     use crate::test_util::{stall_io, within_timeout};
     use common::INVALID_PAGE_ID;
     use tempfile::TempDir;
@@ -169,7 +170,7 @@ mod tests {
     }
 
     fn page_filled(byte: u8) -> PageData {
-        Box::new([byte; PAGE_SIZE])
+        Box::new(IoPage([byte; PAGE_SIZE]))
     }
 
     #[test]
@@ -224,9 +225,9 @@ mod tests {
         drop(scheduler);
 
         assert_eq!(dm.num_writes(), 32);
-        let mut buf = [0u8; PAGE_SIZE];
+        let mut buf = IoPage::zeroed();
         dm.read_page(31, &mut buf).unwrap();
-        assert_eq!(buf, [31u8; PAGE_SIZE]);
+        assert_eq!(buf, page_filled(31));
     }
 
     #[test]

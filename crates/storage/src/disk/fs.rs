@@ -14,6 +14,13 @@ pub trait Fs: Send + Sync {
     /// no such file.
     fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>>;
 
+    /// `open` for a file read and written only in whole pages, at offsets
+    /// that are multiples of a page, from `IoPage`s. The file system may
+    /// then bypass its cache.
+    fn open_pages(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        self.open(path)
+    }
+
     /// The contents of `path`, or `None` if there is no such file.
     fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>>;
 
@@ -54,17 +61,7 @@ pub struct OsFs;
 
 impl Fs for OsFs {
     fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
-        let existed = path.try_exists()?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        if !existed {
-            sync_parent_dir(path)?;
-        }
-        Ok(Box::new(OsFile(file)))
+        open_os_file(path, false)
     }
 
     fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -104,6 +101,64 @@ impl Fs for OsFs {
             .map(|entry| Ok(entry?.file_name()))
             .collect()
     }
+}
+
+/// `OsFs`, but the db file's pages go straight between our buffers and the
+/// disk, without the kernel's page cache (`O_DIRECT` on Linux, `F_NOCACHE`
+/// on macOS): the buffer pool decides when pages are written, and pages
+/// are not cached twice. Nothing reaches the disk's own cache any sooner,
+/// so checkpoints still sync.
+pub struct DirectOsFs;
+
+impl Fs for DirectOsFs {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        OsFs.open(path)
+    }
+
+    fn open_pages(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        open_os_file(path, true)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        OsFs.read(path)
+    }
+
+    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        OsFs.replace(path, bytes)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        OsFs.remove(path)
+    }
+
+    fn list(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+        OsFs.list(dir)
+    }
+}
+
+fn open_os_file(path: &Path, direct: bool) -> io::Result<Box<dyn FsFile>> {
+    let existed = path.try_exists()?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(target_os = "linux")]
+    if direct {
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_DIRECT);
+    }
+    let file = options.open(path)?;
+    #[cfg(target_os = "macos")]
+    if direct {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `fcntl` on a descriptor we own, with an integer argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = direct;
+    if !existed {
+        sync_parent_dir(path)?;
+    }
+    Ok(Box::new(OsFile(file)))
 }
 
 struct OsFile(File);

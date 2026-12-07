@@ -1263,6 +1263,7 @@ dependencies = [
  "crc32c",
  "enum_dispatch",
  "hashlink",
+ "libc",
  "parking_lot",
  "smallvec",
  "tempfile",

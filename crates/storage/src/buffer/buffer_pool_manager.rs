@@ -692,7 +692,7 @@ impl BufferPoolManager {
             .and_then(|bytes| verify_checksum(page_id, &bytes).map(|()| bytes));
         let err = match read {
             Ok(bytes) => {
-                data.0 = *bytes;
+                data.0 = bytes.0;
                 drop(data);
                 return Ok(frame);
             }
@@ -730,8 +730,8 @@ mod tests {
     use super::*;
     use crate::disk::disk_scheduler::DEFAULT_NUM_WORKERS;
     use crate::disk::fs::OsFs;
-    use crate::page::PAGE_SIZE;
     use crate::page::page_header::PageHeader;
+    use crate::page::{IoPage, PAGE_SIZE};
     use crate::test_util::{stall_io, within_timeout};
     use crate::wal::SEGMENT_SIZE;
     use std::thread;
@@ -935,7 +935,7 @@ mod tests {
         assert!(bpm.flush_page(pid).unwrap());
         assert_eq!(dm.num_writes(), 1);
 
-        let mut buf = [0u8; PAGE_SIZE];
+        let mut buf = IoPage::zeroed();
         dm.read_page(pid, &mut buf).unwrap();
         assert_eq!(&buf[AT..][..4], b"data");
     }
@@ -979,7 +979,7 @@ mod tests {
         write_bytes(&bpm, pid, b"data");
         bpm.flush_page(pid).unwrap();
 
-        let mut buf = [0u8; PAGE_SIZE];
+        let mut buf = IoPage::zeroed();
         dm.read_page(pid, &mut buf).unwrap();
         verify_checksum(pid, &buf).unwrap();
         buf[PAGE_SIZE - 1] ^= 1;
@@ -1007,7 +1007,7 @@ mod tests {
         bpm.flush_all_pages().unwrap();
         assert_eq!(dm.num_writes(), 3);
 
-        let mut buf = [0u8; PAGE_SIZE];
+        let mut buf = IoPage::zeroed();
         for &pid in &pids {
             dm.read_page(pid, &mut buf).unwrap();
             assert_eq!(&buf[AT..][..4], [pid as u8 + 1; 4]);
@@ -1043,7 +1043,7 @@ mod tests {
         flusher.join().unwrap();
 
         assert_eq!(dm.num_writes(), pids.len());
-        let mut buf = [0u8; PAGE_SIZE];
+        let mut buf = IoPage::zeroed();
         for &pid in &pids {
             dm.read_page(pid, &mut buf).unwrap();
             assert_eq!(&buf[AT..][..4], [pid as u8 + 1; 4]);
@@ -1077,7 +1077,7 @@ mod tests {
         flusher.join().unwrap();
 
         assert_eq!(dm.num_writes(), 2);
-        let mut buf = [0u8; PAGE_SIZE];
+        let mut buf = IoPage::zeroed();
         dm.read_page(busy, &mut buf).unwrap();
         assert_eq!(&buf[AT..][..4], b"busy");
         assert!(!bpm.read_page(busy, AccessType::Unknown).is_dirty());
@@ -1163,7 +1163,7 @@ mod tests {
         let (dir, dm, bpm) = setup(2);
         drop(dm);
         let (pid, dm, bpm) = page_on_disk(&dir, bpm, b"data");
-        let mut buf = [0u8; PAGE_SIZE];
+        let mut buf = IoPage::zeroed();
         dm.read_page(pid, &mut buf).unwrap();
         buf[PAGE_SIZE - 1] ^= 1;
         dm.write_page(pid, &buf).unwrap();

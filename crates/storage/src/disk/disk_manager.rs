@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 
 use crate::disk::fs::{Fs, FsFile, OsFs};
 use crate::error::{Result, StorageError};
-use crate::page::{PAGE_SIZE, TEMP_PAGE_BASE};
+use crate::page::{IoPage, PAGE_SIZE, TEMP_PAGE_BASE};
 
 /// Number of pages the db file has room for when first created.
 pub const DEFAULT_DB_IO_SIZE: usize = 16;
@@ -93,7 +93,7 @@ impl DiskManager {
         let db_file_name = db_file.as_ref().to_path_buf();
         let meta_file_name = db_file_name.with_extension("meta");
 
-        let db_io = fs.open(&db_file_name)?;
+        let db_io = fs.open_pages(&db_file_name)?;
         // Two managers on one file would hand out the same slots and
         // overwrite each other's `.meta`. The lock goes when `db_io` closes.
         if !db_io.try_lock()? {
@@ -179,13 +179,13 @@ impl DiskManager {
 
     /// Writes `page_data` to the page's slot in the db file, giving the page
     /// a slot first if it does not have one yet.
-    pub fn write_page(&self, page_id: PageId, page_data: &[u8; PAGE_SIZE]) -> Result<()> {
+    pub fn write_page(&self, page_id: PageId, page_data: &IoPage) -> Result<()> {
         check_page_id(page_id)?;
         let (offset, first_write) = self.state.lock().slot_for_write(page_id, &*self.db_io)?;
 
         #[cfg(test)]
         self.run_before_io(page_id);
-        let written = self.db_io.write_at(page_data, offset);
+        let written = self.db_io.write_at(&page_data.0, offset);
         if first_write {
             let mut state = self.state.lock();
             state.finish_first_write(page_id, offset, written.is_ok());
@@ -198,7 +198,7 @@ impl DiskManager {
     /// Reads the page into `page_data`. A page that has never been written
     /// reads as all zeroes. It gets no slot until it is written: a slot
     /// freed by `delete_page` still holds the deleted page's bytes.
-    pub fn read_page(&self, page_id: PageId, page_data: &mut [u8; PAGE_SIZE]) -> Result<()> {
+    pub fn read_page(&self, page_id: PageId, page_data: &mut IoPage) -> Result<()> {
         check_page_id(page_id)?;
         let offset = self.state.lock().pages.get(&page_id).copied();
         let Some(offset) = offset else {
@@ -208,7 +208,7 @@ impl DiskManager {
 
         #[cfg(test)]
         self.run_before_io(page_id);
-        let n = self.db_io.read_at(page_data, offset)?;
+        let n = self.db_io.read_at(&mut page_data.0, offset)?;
         page_data[n..].fill(0);
         self.num_reads.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -477,8 +477,8 @@ mod tests {
         (dir, dm)
     }
 
-    fn page_filled(byte: u8) -> [u8; PAGE_SIZE] {
-        [byte; PAGE_SIZE]
+    fn page_filled(byte: u8) -> IoPage {
+        IoPage([byte; PAGE_SIZE])
     }
 
     fn offset(dm: &DiskManager, page_id: PageId) -> u64 {
@@ -611,7 +611,7 @@ mod tests {
         dm.delete_page(0);
         let mut data = page_filled(9);
         dm.read_page(1, &mut data).unwrap();
-        assert_eq!(data, [0; PAGE_SIZE]);
+        assert_eq!(data, page_filled(0));
     }
 
     #[test]

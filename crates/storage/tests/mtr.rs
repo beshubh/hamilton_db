@@ -10,7 +10,7 @@ use storage::buffer::arc_replacer::AccessType;
 use storage::buffer::buffer_pool_manager::BufferPoolManager;
 use storage::disk::disk_manager::DiskManager;
 use storage::page::page_header::{PageHeader, page_lsn};
-use storage::page::{PAGE_SIZE, TEMP_PAGE_BASE};
+use storage::page::{IoPage, PAGE_SIZE, TEMP_PAGE_BASE};
 use storage::table::table_heap::TableHeap;
 use storage::table::table_page::{MAX_PAYLOAD_SIZE, TablePage, TupleMeta};
 use storage::wal::record::{Kind, PageChanges, PageRedo};
@@ -109,9 +109,9 @@ fn in_memory(bpm: &BufferPoolManager, page_id: PageId) -> [u8; PAGE_SIZE] {
 }
 
 fn on_disk(dm: &DiskManager, page_id: PageId) -> [u8; PAGE_SIZE] {
-    let mut data = [0; PAGE_SIZE];
+    let mut data = IoPage::zeroed();
     dm.read_page(page_id, &mut data).unwrap();
-    data
+    data.0
 }
 
 fn page_ids(pages: &[(PageId, [u8; PAGE_SIZE])]) -> Vec<PageId> {

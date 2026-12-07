@@ -332,7 +332,7 @@ mod tests {
     /// Flips a byte of the page's copy on disk, as a torn write would.
     fn tear(storage: &crate::Storage, page_id: PageId) {
         let disk = storage.bpm.disk_manager();
-        let mut data = [0; PAGE_SIZE];
+        let mut data = crate::page::IoPage::zeroed();
         disk.read_page(page_id, &mut data).unwrap();
         data[PAGE_SIZE / 2] ^= 0xff;
         disk.write_page(page_id, &data).unwrap();

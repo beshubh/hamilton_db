@@ -14,7 +14,7 @@ use crate::{
     disk::disk_scheduler::{DiskFuture, DiskScheduler},
     error::Result,
     page::{
-        PAGE_SIZE, PageBuf,
+        IoPage, PAGE_SIZE, PageBuf,
         page_header::{page_lsn, stamp_checksum},
     },
     wal::log::Log,
@@ -334,7 +334,7 @@ fn queue_write(
         return Ok(None);
     }
     log.flush_to(page_lsn(data))?;
-    let mut data = Box::new(data.0);
+    let mut data = Box::new(IoPage(data.0));
     stamp_checksum(page_id, &mut data);
     Ok(Some(disk_scheduler.write_page(page_id, data)))
 }
