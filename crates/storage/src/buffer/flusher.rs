@@ -15,9 +15,8 @@ use crate::buffer::buffer_pool_manager::BufferPoolManager;
 /// and the first change after a write logs the whole page.
 pub(crate) const COLD_WINDOW: usize = 1024;
 
-/// Writes the flusher has queued at once, one per disk worker. They queue
-/// as background writes, behind sessions' reads, and the log's syncs share
-/// the disk with them.
+/// Writes the flusher has queued at once, one per disk worker. Sessions'
+/// reads queue with them, and the log's syncs share the disk with them.
 pub(crate) const IN_FLIGHT: usize = 16;
 
 /// How often the flusher looks at the cold end when nobody wakes it. It

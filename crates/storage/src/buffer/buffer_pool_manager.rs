@@ -534,7 +534,7 @@ impl BufferPoolManager {
         let batch_size = (self.num_frames / 8).clamp(1, 64);
         let mut busy = Vec::new();
         for batch in page_ids.chunks(batch_size) {
-            self.flush_batch(batch, &mut busy)?;
+            self.flush_batch(batch, true, &mut busy)?;
         }
         for page_id in busy {
             self.flush_page(page_id)?;
@@ -546,8 +546,14 @@ impl BufferPoolManager {
     /// is held until its write is done, so only latches that are free are
     /// taken: waiting for one while holding others could deadlock. Adds the
     /// pages whose latch a writer held to `busy`, for the caller to flush one
-    /// at a time, and returns how many pages it wrote.
-    fn flush_batch(&self, page_ids: &[PageId], busy: &mut Vec<PageId>) -> Result<usize> {
+    /// at a time, and returns how many pages it wrote. The writes queue in the
+    /// `background` if asked.
+    fn flush_batch(
+        &self,
+        page_ids: &[PageId],
+        background: bool,
+        busy: &mut Vec<PageId>,
+    ) -> Result<usize> {
         let frames: Vec<_> = {
             let state = self.latch.lock();
             page_ids
@@ -569,7 +575,7 @@ impl BufferPoolManager {
             };
             // Skips a page whose load failed (see `checked_read_page`).
             if frame.page_id() == Some(page_id) && queued.is_ok() {
-                match guard.start_flush(&self.disk_scheduler, &self.log) {
+                match guard.start_flush(&self.disk_scheduler, &self.log, background) {
                     Ok(write) => writes.extend(write),
                     Err(e) => queued = Err(e),
                 }
@@ -598,7 +604,8 @@ impl BufferPoolManager {
             .collect();
         let mut busy = Vec::new();
         for batch in dirty.chunks(IN_FLIGHT) {
-            let written = self.flush_batch(batch, &mut busy)?;
+            // Not in the background: each write saves a miss from making it.
+            let written = self.flush_batch(batch, false, &mut busy)?;
             self.counters
                 .flusher_writes
                 .fetch_add(written as u64, Ordering::Relaxed);

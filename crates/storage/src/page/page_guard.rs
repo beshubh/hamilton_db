@@ -113,11 +113,13 @@ impl ReadPageGuard {
     }
 
     /// Like `flush`, but only queues the write, so many pages can be written
-    /// at once. Returns `None` if the page is clean.
+    /// at once, in the background if `background` (see `DiskScheduler`).
+    /// Returns `None` if the page is clean.
     pub(crate) fn start_flush(
         self,
         disk_scheduler: &DiskScheduler,
         log: &Log,
+        background: bool,
     ) -> Result<Option<PendingFlush>> {
         let write = queue_write(
             self.page_id,
@@ -125,7 +127,7 @@ impl ReadPageGuard {
             self.buf(),
             disk_scheduler,
             log,
-            true,
+            background,
         )?;
         Ok(write.map(|write| PendingFlush { guard: self, write }))
     }
