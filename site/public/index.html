@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>hamilton_db</title>
-<meta name="description" content="A small relational database written in Rust. Row-based, fixed-size pages on disk, Postgres-compatible SQL. Built to learn how databases work from the inside.">
+<meta name="description" content="A relational OLTP database in Rust that speaks the Postgres wire protocol. Serializable MVTO transactions, B+ tree indexes, and crash recovery from a write-ahead log.">
 <meta name="theme-color" content="#f3f2f2">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -31,7 +31,7 @@
   </div>
   <div class="hero-row">
     <div class="hero-copy">
-      <p class="lede">A small relational database written in Rust. Row-based, fixed-size pages on disk, Postgres-compatible SQL. Built to learn how databases work from the inside.</p>
+      <p class="lede">A relational OLTP database in Rust that speaks the Postgres wire protocol. Serializable MVTO transactions, B+ tree indexes, and crash recovery from a write-ahead log.</p>
       <div class="buttons">
         <a href="#run" class="btn btn-primary">Run it <span aria-hidden="true">→</span></a>
         <a href="https://github.com/beshubh/hamilton_db" class="btn btn-secondary">Source <span aria-hidden="true">↗</span></a>
@@ -72,7 +72,7 @@
   <div class="facts">
     <div class="fact"><span class="fact-title">Fixed-size pages</span><span class="fact-text">Every table is stored as pages of the same size on disk.</span></div>
     <div class="fact"><span class="fact-title">Slots point to rows</span><span class="fact-text">The slot array at the front records where each row lives.</span></div>
-    <div class="fact"><span class="fact-title">Whole rows</span><span class="fact-text">Each tuple is stored whole in its slot. That's what row-based means.</span></div>
+    <div class="fact"><span class="fact-title">Newest version in place</span><span class="fact-text">A row keeps its slot across updates. Older versions live in an undo log.</span></div>
   </div>
 </section>
 
@@ -82,26 +82,26 @@
     <p class="layers-intro">Each layer is its own crate, from SQL at the top down to the bytes on disk.</p>
   </div>
   <ul class="stairs">
-    <li class="stair" style="margin-left:min(16%, 200px);"><h3 class="stair-title">SQL</h3><span class="stair-desc">Postgres-dialect parser, type-checking binder, expression engine.</span></li>
-    <li class="stair" style="margin-left:min(12%, 150px);"><h3 class="stair-title">Catalog</h3><span class="stair-desc">Table, column and index metadata in system tables.</span></li>
-    <li class="stair" style="margin-left:min(8%, 100px);"><h3 class="stair-title">MVCC</h3><span class="stair-desc">Tuple versions chained through an undo log; vacuum reclaims deleted rows.</span></li>
-    <li class="stair" style="margin-left:min(4%, 50px);"><h3 class="stair-title">Tables</h3><span class="stair-desc">Row-oriented heaps; each tuple stored whole in a page slot.</span></li>
+    <li class="stair" style="margin-left:min(20%, 250px);"><h3 class="stair-title">Wire</h3><span class="stair-desc">Postgres wire protocol, simple and extended query flows. psql, psycopg and Django connect unchanged.</span></li>
+    <li class="stair" style="margin-left:min(16%, 200px);"><h3 class="stair-title">SQL</h3><span class="stair-desc">Postgres-dialect parser, binder, and planner. Hash and index joins, hash aggregation, sort, EXPLAIN.</span></li>
+    <li class="stair" style="margin-left:min(12%, 150px);"><h3 class="stair-title">Transactions</h3><span class="stair-desc">Serializable MVTO. Readers never block writers. A conflict fails with 40001 so the client retries.</span></li>
+    <li class="stair" style="margin-left:min(8%, 100px);"><h3 class="stair-title">Recovery</h3><span class="stair-desc">Write-ahead log with group commit and ARIES recovery. Acknowledged commits survive kill -9.</span></li>
+    <li class="stair" style="margin-left:min(4%, 50px);"><h3 class="stair-title">Tables &amp; indexes</h3><span class="stair-desc">Row-oriented heaps and B+ tree indexes for primary keys, UNIQUE, and secondary keys.</span></li>
     <li class="stair stair-base"><h3 class="stair-title">Storage</h3><span class="stair-desc">Slotted pages, buffer pool with an ARC replacer, disk scheduler.</span></li>
   </ul>
-  <div class="types"><span class="types-label">Types:</span><span>INT</span><span>BIGINT</span><span>BOOL</span><span>VARCHAR(n)</span></div>
+  <div class="types"><span class="types-label">Types:</span><span>INT</span><span>BIGINT</span><span>DOUBLE PRECISION</span><span>BOOL</span><span>VARCHAR(n)</span><span>TIMESTAMPTZ</span></div>
 </section>
 
 <section id="run" class="run">
   <div class="run-inner">
     <div class="run-copy">
       <h2 class="display run-title">Take it<br>for a spin.</h2>
-      <p class="run-text">Clone the repo, build the workspace and open the interactive SQL shell. Then race it against a local Postgres loaded with the same data.</p>
+      <p class="run-text">Start the server, then connect with the bundled shell or with psql.</p>
     </div>
     <div class="cmds">
-      <div class="cmd"><code><span class="prompt">$ </span>cargo build --workspace</code><button type="button" class="copy" data-cmd="cargo build --workspace" aria-label="copy: cargo build --workspace">copy</button></div>
-      <div class="cmd"><code><span class="prompt">$ </span>cargo test --workspace</code><button type="button" class="copy" data-cmd="cargo test --workspace" aria-label="copy: cargo test --workspace">copy</button></div>
-      <div class="cmd"><code><span class="prompt">$ </span>cargo run -p hamilton-cli</code><button type="button" class="copy" data-cmd="cargo run -p hamilton-cli" aria-label="copy: cargo run -p hamilton-cli">copy</button></div>
-      <div class="cmd"><code><span class="prompt">$ </span>cargo run --release -p bench -- --pg postgres://postgres@127.0.0.1:5432</code><button type="button" class="copy" data-cmd="cargo run --release -p bench -- --pg postgres://postgres@127.0.0.1:5432" aria-label="copy: cargo run --release -p bench -- --pg postgres://postgres@127.0.0.1:5432">copy</button></div>
+      <div class="cmd"><code><span class="prompt">$ </span>cargo run --release -p hamilton-server</code><button type="button" class="copy" data-cmd="cargo run --release -p hamilton-server" aria-label="copy: cargo run --release -p hamilton-server">copy</button></div>
+      <div class="cmd"><code><span class="prompt">$ </span>cargo run --release -p hamilton-cli</code><button type="button" class="copy" data-cmd="cargo run --release -p hamilton-cli" aria-label="copy: cargo run --release -p hamilton-cli">copy</button></div>
+      <div class="cmd"><code><span class="prompt">$ </span>psql -h 127.0.0.1 -p 6942</code><button type="button" class="copy" data-cmd="psql -h 127.0.0.1 -p 6942" aria-label="copy: psql -h 127.0.0.1 -p 6942">copy</button></div>
     </div>
     <span class="sr-only" aria-live="polite" id="copy-status"></span>
   </div>
