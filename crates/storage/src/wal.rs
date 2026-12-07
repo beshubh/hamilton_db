@@ -28,13 +28,18 @@ use checkpoint::Checkpointer;
 use log::Log;
 
 /// How often `open` has a fuzzy checkpoint taken.
-pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(300);
 
 /// The size `open` lets a log segment grow to before starting the next.
 /// Starting a segment costs two syncs on the flush that needs it, and
-/// removing one costs a directory sync, so the same log growth triggers a
-/// checkpoint, which then removes about one.
+/// removing one costs a directory sync.
 pub const SEGMENT_SIZE: u64 = 64 << 20;
+
+/// Segments the log grows by before a checkpoint is taken anyway. Each
+/// checkpoint writes every dirty page, and the first change to each page
+/// after it logs a full page image, so taking them often floods the disk
+/// and the log under random writes.
+pub const CHECKPOINT_SEGMENTS: u64 = 16;
 
 /// An open database: its buffer pool, and the thread that takes its
 /// checkpoints. Dropping it stops the thread and writes nothing, as a crash
@@ -70,7 +75,8 @@ pub fn open(path: impl AsRef<Path>, pool_size: usize) -> Result<Storage> {
 
 /// `open` on the files of `fs`, starting a log segment once the last holds
 /// `segment_size` bytes, and taking a fuzzy checkpoint every
-/// `checkpoint_interval`, or sooner once the log grows by `segment_size`.
+/// `checkpoint_interval`, or sooner once the log grows by
+/// [`CHECKPOINT_SEGMENTS`] segments.
 /// With no interval it takes none.
 pub fn open_with(
     fs: Arc<dyn Fs>,
@@ -87,7 +93,10 @@ pub fn open_with(
     let bpm = Arc::new(BufferPoolManager::new(pool_size, disk, log));
     recovery::recover(&bpm)?;
     let checkpointer = checkpoint_interval
-        .map(|interval| Checkpointer::start(Arc::clone(&bpm), interval, segment_size));
+        .map(|interval| {
+            let log_growth = segment_size.saturating_mul(CHECKPOINT_SEGMENTS);
+            Checkpointer::start(Arc::clone(&bpm), interval, log_growth)
+        });
     Ok(Storage { bpm, checkpointer })
 }
 

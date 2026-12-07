@@ -53,9 +53,13 @@ pub struct FrameHeader {
 
 impl FrameHeader {
     pub fn new(frame_id: FrameId) -> Self {
+        Self::with_data(frame_id, Arc::new(RwLock::new(PageBuf::zeroed())))
+    }
+
+    fn with_data(frame_id: FrameId, data: Arc<RwLock<PageBuf>>) -> Self {
         Self {
             frame_id,
-            data: Arc::new(RwLock::new(PageBuf::zeroed())),
+            data,
             pin_count: AtomicUsize::new(0),
             is_dirty: AtomicBool::new(false),
             rec_lsn: AtomicU64::new(INVALID_LSN),
@@ -204,8 +208,15 @@ impl BufferPoolManager {
     /// the highest page in the db file. Recovery (`storage::open`) raises
     /// that past every page the log names before anything else runs.
     pub(crate) fn new(num_frames: usize, disk_manager: Arc<DiskManager>, log: Log) -> Self {
-        let frames = (0..num_frames)
-            .map(|i| Arc::new(FrameHeader::new(i as FrameId)))
+        // Pages first, so the headers end up side by side rather than one
+        // per page: checkpoints walk every header.
+        let pages: Vec<_> = (0..num_frames)
+            .map(|_| Arc::new(RwLock::new(PageBuf::zeroed())))
+            .collect();
+        let frames = pages
+            .into_iter()
+            .enumerate()
+            .map(|(i, data)| Arc::new(FrameHeader::with_data(i as FrameId, data)))
             .collect();
         let state = BufferPoolManagerState {
             page_table: HashMap::default(),
@@ -443,19 +454,12 @@ impl BufferPoolManager {
     /// Flushes every page whose first change since it was last written is
     /// older than the record at `lsn`.
     pub(crate) fn flush_older_than(&self, lsn: Lsn) -> Result<()> {
-        let page_ids: Vec<PageId> = {
-            let state = self.latch.lock();
-            let old = |&(_, &frame_id): &(&PageId, &FrameId)| {
-                let rec_lsn = self.frame(frame_id).rec_lsn();
-                rec_lsn != INVALID_LSN && rec_lsn < lsn
-            };
-            state
-                .page_table
-                .iter()
-                .filter(old)
-                .map(|(&id, _)| id)
-                .collect()
-        };
+        let page_ids: Vec<PageId> = self
+            .dirty_pages()
+            .into_iter()
+            .filter(|&(_, rec_lsn)| rec_lsn < lsn)
+            .map(|(page_id, _)| page_id)
+            .collect();
         self.flush_pages(&page_ids)
     }
 

@@ -1,4 +1,5 @@
 use anyhow::{Context, bail};
+
 use hamilton_server::{DEFAULT_PORT, Database, Server};
 use storage::buffer::buffer_pool_manager::DEFAULT_POOL_SIZE;
 use storage::wal::SEGMENT_SIZE;
@@ -14,8 +15,9 @@ the Postgres wire protocol until Ctrl-C or SIGTERM.
   --port PORT                port to listen on (default 6942; 0 picks a free one)
   --pool-size FRAMES         4 KiB pages the buffer pool holds (default 16384,
                              at least 64)
-  --log-segment-size BYTES   log growth that starts a new log segment and a
-                             checkpoint (default 64 MiB, at least 65536)
+  --log-segment-size BYTES   log growth that starts a new log segment
+                             (default 64 MiB, at least 65536); a checkpoint
+                             follows every 16 segments
 
 Set HAMILTON_LOG to error, warn, info, debug or trace to log to stderr.";
 
