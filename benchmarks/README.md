@@ -22,6 +22,13 @@ that `sum(balance)` is still 0.
 
 ## Machines
 
+To skip the manual setup below on fresh Ubuntu VMs, run
+`cloud/machine.sh up server=root@IP client=root@IP` from your laptop. It
+bootstraps both machines over SSH and registers them as Rex hosts.
+`cloud/machine.sh down` pulls the results and forgets the machines. Claude Code
+drives the whole flow through the `bench-machines` skill.
+
+
 - **Same AZ and a cluster placement group.** Connect over private IPs. Open
   TCP 6942 in the server's security group to the client's security group only.
 - **Ubuntu 24.04** on both. Its `postgresql-client` ships pgbench 16, which
