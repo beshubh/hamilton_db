@@ -22,10 +22,13 @@
 //!
 //! An insert first tries the optimistic way: it descends like a reader and
 //! write-latches only the leaf. Most inserts fit in their leaf and are done
-//! there. One that does not, or one into an empty tree, starts over the
-//! pessimistic way: it write-latches from the header page down, releasing
-//! everything above a page that is safe (one a split below cannot reach),
-//! splits the leaf and carries the split up through the pages still held.
+//! there. One that does not starts over, write-latching the leaf's parent
+//! too, and splits the leaf if the parent has room for its separator.
+//! Only when the parent may split as well, or the tree is empty or a single
+//! leaf, does it start over the pessimistic way: it write-latches from the
+//! header page down, releasing everything above a page that is safe (one a
+//! split below cannot reach), splits the leaf and carries the split up
+//! through the pages still held.
 //!
 //! A remove works the same way. The optimistic one removes from the leaf if
 //! that leaves it at least half full (a root leaf only has to keep a key).
@@ -237,28 +240,102 @@ impl<CmpT: KeyComparator, const NUM_TOMBS: usize> Btree<CmpT, NUM_TOMBS> {
     pub(crate) fn insert_by(&self, by: Logged<'_>, key: &[u8], rid: Rid) -> Result<bool> {
         check_key_size(key, Self::MAX_KEY_SIZE)?;
         match self.insert_optimistic(by, key, rid)? {
-            Some(inserted) => Ok(inserted),
-            None => self.insert_pessimistic(by, key, rid),
+            Attempt::Done(inserted) => return Ok(inserted),
+            Attempt::SplitLeaf => {
+                if let Some(inserted) = self.insert_with_parent(by, key, rid)? {
+                    return Ok(inserted);
+                }
+            }
+            Attempt::Pessimistic => {}
         }
+        self.insert_pessimistic(by, key, rid)
     }
 
     /// Inserts `key` into its leaf, holding only read latches above it.
-    /// Returns `None`, changing nothing, if the tree is empty or the leaf
-    /// has no room for `key`: either needs the pessimistic insert.
-    fn insert_optimistic(&self, by: Logged<'_>, key: &[u8], rid: Rid) -> Result<Option<bool>> {
+    /// Changes nothing if the tree is empty or the leaf has no room for
+    /// `key`, and says which insert to try next.
+    fn insert_optimistic(&self, by: Logged<'_>, key: &[u8], rid: Rid) -> Result<Attempt> {
         let mtr = self.mtr(by);
         mtr.undo_index_insert(self.header_page_id, key);
-        let Some((mut guard, _)) = self.find_leaf_mut(&mtr, key)? else {
-            return Ok(None);
+        let Some((mut guard, is_root)) = self.find_leaf_mut(&mtr, key)? else {
+            return Ok(Attempt::Pessimistic);
         };
         let leaf = LeafPage::<NUM_TOMBS>::new(guard.data())?;
         let position = match leaf.insert_position(key, &self.comparator) {
             Ok(position) => position,
-            Err(StorageError::DuplicateKey) => return Ok(Some(false)),
-            Err(StorageError::PageFull) => return Ok(None),
+            Err(StorageError::DuplicateKey) => return Ok(Attempt::Done(false)),
+            Err(StorageError::PageFull) if is_root => return Ok(Attempt::Pessimistic),
+            Err(StorageError::PageFull) => return Ok(Attempt::SplitLeaf),
             Err(e) => return Err(e),
         };
         guard.apply(leaf_insert::<NUM_TOMBS>(position, key, rid))?;
+        Ok(Attempt::Done(true))
+    }
+
+    /// Inserts `key`, splitting its leaf if it is full, holding write
+    /// latches on only the leaf and its parent. Returns `None`, changing
+    /// nothing, if the tree is empty or a single leaf, or the parent has no
+    /// room for the separator: those need the pessimistic insert.
+    ///
+    /// The parent is write-latched under a read latch on the page above it
+    /// (the header page, for a root), which keeps it from splitting, merging
+    /// or becoming another level, so it still covers `key` and its children
+    /// are leaves. Since the parent will not split, the root and the header
+    /// page do not change.
+    fn insert_with_parent(&self, by: Logged<'_>, key: &[u8], rid: Rid) -> Result<Option<bool>> {
+        let mtr = self.mtr(by);
+        mtr.undo_index_insert(self.header_page_id, key);
+        let header = self
+            .bpm
+            .checked_read_page(self.header_page_id, AccessType::Index)?;
+        let root_page_id = BtreeHeaderPage::new(header.get_data())?.root_page_id();
+        if root_page_id == INVALID_PAGE_ID {
+            return Ok(None);
+        }
+        let mut above = header;
+        let mut parent = self
+            .bpm
+            .checked_read_page(root_page_id, AccessType::Index)?;
+        if page_type(parent.get_data()) == Ok(PageType::BTreeLeaf) {
+            return Ok(None);
+        }
+        loop {
+            let child_page_id = InternalPage::new(parent.get_data())?.lookup(key, &self.comparator);
+            let child = self
+                .bpm
+                .checked_read_page(child_page_id, AccessType::Index)?;
+            if page_type(child.get_data()) == Ok(PageType::BTreeLeaf) {
+                break;
+            }
+            // Assigning drops the old `above` only after the child's latch
+            // is taken.
+            above = std::mem::replace(&mut parent, child);
+        }
+        let parent_page_id = parent.page_id();
+        drop(parent);
+        let parent = self.bpm.write_page(&mtr, parent_page_id)?;
+        drop(above);
+
+        // Another writer may have split the leaf meanwhile.
+        let leaf_page_id = InternalPage::new(parent.data())?.lookup(key, &self.comparator);
+        let mut guard = self.bpm.write_page(&mtr, leaf_page_id)?;
+        let leaf = LeafPage::<NUM_TOMBS>::new(guard.data())?;
+        match leaf.insert_position(key, &self.comparator) {
+            Ok(position) => {
+                guard.apply(leaf_insert::<NUM_TOMBS>(position, key, rid))?;
+                return Ok(Some(true));
+            }
+            Err(StorageError::DuplicateKey) => return Ok(Some(false)),
+            Err(StorageError::PageFull) => {}
+            Err(e) => return Err(e),
+        }
+        if !InternalPage::new(parent.data())?.has_room_for(leaf.split_key().len()) {
+            return Ok(None);
+        }
+        let mut ctx = Context::new();
+        ctx.root_page_id = root_page_id;
+        ctx.write_set.push_back(parent);
+        self.split_leaf(&mtr, &mut ctx, guard, key, rid)?;
         Ok(Some(true))
     }
 
@@ -300,7 +377,6 @@ impl<CmpT: KeyComparator, const NUM_TOMBS: usize> Btree<CmpT, NUM_TOMBS> {
             }
         }
 
-        let leaf_page_id = guard.page_id();
         // The leaf may not need splitting after all: `key` may be there
         // already, or tombstoned, or another writer made room.
         let leaf = LeafPage::<NUM_TOMBS>::new(guard.data())?;
@@ -313,9 +389,23 @@ impl<CmpT: KeyComparator, const NUM_TOMBS: usize> Btree<CmpT, NUM_TOMBS> {
             Err(StorageError::PageFull) => {}
             Err(e) => return Err(e),
         }
+        self.split_leaf(&mtr, &mut ctx, guard, key, rid)?;
+        Ok(true)
+    }
 
+    /// Splits the full leaf in `guard`, puts `key` in the half it belongs
+    /// in, and carries the split up through `ctx`'s write set.
+    fn split_leaf<'m>(
+        &self,
+        mtr: &'m Mtr<'_>,
+        ctx: &mut Context<'m>,
+        mut guard: MtrPage<'m>,
+        key: &[u8],
+        rid: Rid,
+    ) -> Result<()> {
+        let leaf_page_id = guard.page_id();
         let right_page_id = self.bpm.new_page();
-        let mut right_guard = self.bpm.write_page(&mtr, right_page_id)?;
+        let mut right_guard = self.bpm.write_page(mtr, right_page_id)?;
         let mut leaf = LeafPageMut::<NUM_TOMBS>::new(guard.raw_mut())?;
         let mut right = LeafPageMut::<NUM_TOMBS>::init(right_guard.raw_mut());
         leaf.split_to(&mut right, right_page_id);
@@ -327,14 +417,8 @@ impl<CmpT: KeyComparator, const NUM_TOMBS: usize> Btree<CmpT, NUM_TOMBS> {
         }
         .expect("each half of a split has room for one more key");
 
-        finish_change(self.insert_into_parent(
-            &mtr,
-            &mut ctx,
-            leaf_page_id,
-            separator,
-            right_page_id,
-        ));
-        Ok(true)
+        finish_change(self.insert_into_parent(mtr, ctx, leaf_page_id, separator, right_page_id));
+        Ok(())
     }
 
     /// Puts `separator` and `right_page_id`, the page split off the right of
@@ -839,6 +923,13 @@ impl<CmpT: KeyComparator, const NUM_TOMBS: usize> Btree<CmpT, NUM_TOMBS> {
             parent = guard;
         }
     }
+}
+
+/// What an optimistic insert did, or which insert to try next.
+enum Attempt {
+    Done(bool),
+    SplitLeaf,
+    Pessimistic,
 }
 
 fn leaf_insert<const NUM_TOMBS: usize>(

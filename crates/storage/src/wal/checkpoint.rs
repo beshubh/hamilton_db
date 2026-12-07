@@ -162,10 +162,14 @@ fn take(bpm: &BufferPoolManager, last_start: &mut Lsn) -> Result<Checkpoint> {
     // change after `start_lsn`, logged whole: redo never reads a page from
     // disk. A free logged before `start_lsn` and applied after the
     // directory copy is still pending, so redo reads from it.
-    let (start_lsn, att, next_tid, dirty, pending_free) = log.at_end(|end, att, next_tid| {
+    let (start_lsn, att, next_tid, pending_free) = log.at_end(|end, att, next_tid| {
         let pending_free = bpm.checkpoints().oldest_pending_free();
-        (end, att.clone(), next_tid, bpm.dirty_pages(), pending_free)
+        (end, att.clone(), next_tid, pending_free)
     });
+    // Every record before `start_lsn` set its pages' rec_lsn as it was
+    // appended, so the walk over every frame can run without holding off
+    // appends.
+    let dirty = bpm.dirty_pages();
     // Frames are scanned before the directory is copied. A page the scan
     // finds clean finished its write, and a first write's slot is in the
     // directory before the frame is marked clean, so the copy has it. A page
@@ -253,8 +257,8 @@ fn run(
         }
         let end = bpm.log().end();
         let due = last_time.elapsed() >= interval || end - last_end >= log_growth;
-        let idle = end == last_end && bpm.dirty_pages().is_empty();
-        if !due || idle {
+        // `dirty_pages` walks every frame, so only once a checkpoint is due.
+        if !due || (end == last_end && bpm.dirty_pages().is_empty()) {
             continue;
         }
         if let Err(e) = fuzzy(bpm) {

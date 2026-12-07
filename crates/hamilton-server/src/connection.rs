@@ -38,6 +38,7 @@ pub(crate) fn serve(db: &Database, mut stream: TcpStream) -> io::Result<()> {
     if !handshake(&mut reader, &mut stream, &mut out)? {
         return Ok(());
     }
+    out.clear();
     let mut session = db.session();
     let mut extended = Extended::default();
     let mut body = Vec::new();
@@ -45,7 +46,6 @@ pub(crate) fn serve(db: &Database, mut stream: TcpStream) -> io::Result<()> {
     // skipped, as Postgres does.
     let mut skipping = false;
     while let Some(tag) = wire::read_message(&mut reader, &mut body)? {
-        out.clear();
         match frontend::decode(tag, &body)? {
             Message::Query(sql) => {
                 query(db.catalog(), &mut session, sql, &mut out);
@@ -83,7 +83,12 @@ pub(crate) fn serve(db: &Database, mut stream: TcpStream) -> io::Result<()> {
                 return Ok(());
             }
         }
-        stream.write_all(&out)?;
+        // Like Postgres, replies to extended query messages wait for a Sync
+        // or Flush, so one round trip costs one write.
+        if matches!(tag, b'Q' | b'S' | b'H') || out.len() >= 64 * 1024 {
+            stream.write_all(&out)?;
+            out.clear();
+        }
     }
     Ok(())
 }

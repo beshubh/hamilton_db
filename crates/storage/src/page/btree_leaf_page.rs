@@ -168,6 +168,12 @@ impl<BufT: Deref<Target = [u8; PAGE_SIZE]>, const NUM_TOMBS: usize> BtreeLeafPag
         Self::LAYOUT.key(&self.data, index)
     }
 
+    /// The key `split_to` would make the right page's first, and so the
+    /// separator its parent gets.
+    pub fn split_key(&self) -> &[u8] {
+        Self::LAYOUT.key(&self.data, Self::LAYOUT.split_index(&self.data))
+    }
+
     /// The record id at `index`, which must be in `0..size`. It may be
     /// tombstoned.
     pub fn value_at(&self, index: usize) -> Rid {

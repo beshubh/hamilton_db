@@ -7,8 +7,9 @@
 //! All little-endian. `len` counts the whole record. `crc` is CRC-32C of
 //! everything after it. `lsn` is the record's own position, so bytes left
 //! over from an older log never pass for a record. `lsn` and `prev_lsn` are
-//! only known inside the log's critical section, so `RecordBuf` checksums the
-//! rest up front and `Log::append` folds them in with `crc32c_combine`.
+//! only known inside the log's critical section, so `Log::append` checksums
+//! the record there: a hardware CRC of a whole page takes ~200 ns, where
+//! `crc32c_combine` takes microseconds.
 //!
 //! The body depends on the kind:
 //!
@@ -77,8 +78,6 @@ impl TryFrom<u8> for Kind {
 #[derive(Default)]
 pub struct RecordBuf {
     bytes: Vec<u8>,
-    /// CRC-32C of `bytes[TID..]`, set by `finish`.
-    tail_crc: u32,
 }
 
 impl RecordBuf {
@@ -100,8 +99,7 @@ impl RecordBuf {
         &mut self.bytes
     }
 
-    /// Ends the record: sets its length and checksums the part that does
-    /// not depend on where it lands in the log.
+    /// Ends the record: sets its length.
     ///
     /// # Panics
     /// If the record is longer than `u32::MAX` bytes.
@@ -109,7 +107,6 @@ impl RecordBuf {
         assert!(self.bytes.len() >= HEADER_SIZE, "finish without begin");
         let len = u32::try_from(self.bytes.len()).expect("log record too long");
         self.bytes[LEN..CRC].copy_from_slice(&len.to_le_bytes());
-        self.tail_crc = crc32c::crc32c(&self.bytes[TID..]);
     }
 
     pub fn len(&self) -> usize {
@@ -124,10 +121,6 @@ impl RecordBuf {
         &self.bytes
     }
 
-    pub(crate) fn tail_crc(&self) -> u32 {
-        self.tail_crc
-    }
-
     pub(crate) fn kind(&self) -> Kind {
         Kind::try_from(self.bytes[KIND]).expect("set by begin")
     }
@@ -138,12 +131,11 @@ impl RecordBuf {
 }
 
 /// Fills in `lsn` and `prev_lsn` of a record copied into the log buffer, and
-/// its checksum. `tail_crc` is the one `RecordBuf::finish` computed.
-pub(crate) fn seal(record: &mut [u8], lsn: Lsn, prev_lsn: Lsn, tail_crc: u32) {
+/// its checksum.
+pub(crate) fn seal(record: &mut [u8], lsn: Lsn, prev_lsn: Lsn) {
     record[LSN..PREV_LSN].copy_from_slice(&lsn.to_le_bytes());
     record[PREV_LSN..TID].copy_from_slice(&prev_lsn.to_le_bytes());
-    let linked = crc32c::crc32c(&record[LSN..TID]);
-    let crc = crc32c::crc32c_combine(linked, tail_crc, record.len() - TID);
+    let crc = crc32c::crc32c(&record[LSN..]);
     record[CRC..LSN].copy_from_slice(&crc.to_le_bytes());
 }
 
@@ -290,6 +282,13 @@ pub enum Before<'a> {
     Meta(TupleMeta),
     /// The tuple's meta and stored payload, padding included.
     Tuple { meta: TupleMeta, payload: &'a [u8] },
+    /// The tuple's meta and the payload bytes from `at` that a patch
+    /// overwrote.
+    Patch {
+        meta: TupleMeta,
+        at: usize,
+        bytes: &'a [u8],
+    },
 }
 
 const UNDO_HEAP: u8 = 1;
@@ -300,6 +299,7 @@ const UNDO_DROP: u8 = 5;
 const BEFORE_INSERTED: u8 = 1;
 const BEFORE_META: u8 = 2;
 const BEFORE_TUPLE: u8 = 3;
+const BEFORE_PATCH: u8 = 4;
 const KEEP_ALL: u16 = u16::MAX;
 
 impl<'a> Undo<'a> {
@@ -313,6 +313,7 @@ impl<'a> Undo<'a> {
     /// drop          5 | num_heaps u16 | num_trees u16 | page_id i32 * (num_heaps + num_trees)
     ///
     /// before: 1 (inserted) | 2 meta | 3 meta len u16 payload
+    ///         | 4 meta at u16 len u16 bytes
     /// ```
     ///
     /// `keep_len` is `u16::MAX` for `None`.
@@ -340,6 +341,13 @@ impl<'a> Undo<'a> {
                         encode_meta(buf, &meta);
                         buf.extend_from_slice(&u16_of(payload.len()).to_le_bytes());
                         buf.extend_from_slice(payload);
+                    }
+                    Before::Patch { meta, at, bytes } => {
+                        buf.push(BEFORE_PATCH);
+                        encode_meta(buf, &meta);
+                        buf.extend_from_slice(&u16_of(at).to_le_bytes());
+                        buf.extend_from_slice(&u16_of(bytes.len()).to_le_bytes());
+                        buf.extend_from_slice(bytes);
                     }
                 }
             }
@@ -440,6 +448,15 @@ impl<'a> Undo<'a> {
                         Before::Tuple {
                             meta,
                             payload: r.bytes(len)?,
+                        }
+                    }
+                    BEFORE_PATCH => {
+                        let (meta, at) = (r.meta()?, r.u16()?.into());
+                        let len = r.u16()?.into();
+                        Before::Patch {
+                            meta,
+                            at,
+                            bytes: r.bytes(len)?,
                         }
                     }
                     other => return Err(corrupt_undo(other)),

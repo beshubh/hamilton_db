@@ -30,7 +30,8 @@
 //! locked ones for their own. The log keeps the next Tid for that
 //! (`Log::next_tid`), and [`Watermark::new`] takes it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::Instant;
 
 use common::{INVALID_TXN_ID, TXN_UNCOMMITTED_BIT, TxnId};
@@ -39,13 +40,15 @@ use parking_lot::{Condvar, Mutex};
 /// Allocates Tids and tracks which are active, to give the watermark.
 pub struct Watermark {
     inner: Mutex<Inner>,
-    /// Wakes `wait_for_end` callers whenever a transaction ends.
-    ended: Condvar,
 }
 
 struct Inner {
     next: TxnId,
     active: BTreeSet<TxnId>,
+    /// What `wait_for_end` callers wait on, by the Tid they wait for, so an
+    /// end wakes only its own waiters: under contention most transactions
+    /// have some.
+    waiters: HashMap<TxnId, Arc<Condvar>>,
 }
 
 impl Watermark {
@@ -62,8 +65,8 @@ impl Watermark {
             inner: Mutex::new(Inner {
                 next,
                 active: BTreeSet::new(),
+                waiters: HashMap::new(),
             }),
-            ended: Condvar::new(),
         }
     }
 
@@ -86,9 +89,14 @@ impl Watermark {
     ///
     /// Panics if `tid` is not active.
     pub fn end(&self, tid: TxnId) {
-        let removed = self.inner.lock().active.remove(&tid);
+        let mut inner = self.inner.lock();
+        let removed = inner.active.remove(&tid);
+        let waiters = inner.waiters.remove(&tid);
+        drop(inner);
         assert!(removed, "transaction {tid} is not active");
-        self.ended.notify_all();
+        if let Some(waiters) = waiters {
+            waiters.notify_all();
+        }
     }
 
     /// Blocks until `tid` is not active, or until `deadline`. Returns
@@ -96,7 +104,8 @@ impl Watermark {
     pub fn wait_for_end(&self, tid: TxnId, deadline: Instant) -> bool {
         let mut inner = self.inner.lock();
         while inner.active.contains(&tid) {
-            if self.ended.wait_until(&mut inner, deadline).timed_out() {
+            let waiters = Arc::clone(inner.waiters.entry(tid).or_default());
+            if waiters.wait_until(&mut inner, deadline).timed_out() {
                 return !inner.active.contains(&tid);
             }
         }

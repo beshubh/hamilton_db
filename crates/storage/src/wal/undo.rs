@@ -187,6 +187,12 @@ fn undo_heap(txn: &TxnLog<Aborting>, by: Logged<'_>, rid: Rid, before: Before<'_
             payload,
             padded_to: payload.len(),
         },
+        Before::Patch { meta, at, bytes } => PageOp::HeapPatch {
+            slot: rid.slot,
+            meta,
+            at,
+            bytes,
+        },
     };
     page.apply(op)
 }

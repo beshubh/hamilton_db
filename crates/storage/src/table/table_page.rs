@@ -354,6 +354,23 @@ impl<B: DerefMut<Target = [u8; PAGE_SIZE]>> TablePage<B> {
         Ok(())
     }
 
+    /// Sets the meta of the tuple in `slot` and overwrites its payload from
+    /// byte `at` with `bytes`, leaving its length as it was. Fails with
+    /// `InvalidSlot` if the slot holds no tuple or the bytes run past it.
+    pub fn patch(&mut self, slot: SlotId, meta: &TupleMeta, at: usize, bytes: &[u8]) -> Result<()> {
+        let s = self.live_slot(slot)?;
+        let (offset, len) = (s.offset.get() as usize, s.len.get() as usize);
+        if TUPLE_HEADER_SIZE + at + bytes.len() > len {
+            return Err(StorageError::InvalidSlot(slot));
+        }
+        let tuple = &mut self.data[offset..offset + len];
+        TupleHeader::from(meta)
+            .write_to(&mut tuple[..TUPLE_HEADER_SIZE])
+            .unwrap();
+        tuple[TUPLE_HEADER_SIZE + at..][..bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
     /// Replaces the tuple in `slot` with `payload` followed by zeros up to
     /// `padded_to` bytes; its slot, and so its `Rid`, stays the same. A
     /// tuple that no longer fits in place moves within the page, compacting
