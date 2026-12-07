@@ -381,9 +381,12 @@ impl ExecutionEngine {
         {
             return false;
         }
-        // Conflicting again means others keep getting in first.
+        // Conflicting again means others keep getting in first. A commit
+        // takes about one log sync, so the wait is microseconds, jittered so
+        // that the ones that lost a race don't all come back at once.
         if attempt > 0 {
-            let backoff = Duration::from_millis(1 << attempt.min(6));
+            let max: u64 = 50 << attempt.min(6);
+            let backoff = Duration::from_micros(max / 2 + tid % (max / 2));
             thread::sleep(backoff.min(deadline.saturating_duration_since(Instant::now())));
         }
         Instant::now() < deadline
