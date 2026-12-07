@@ -201,7 +201,7 @@ impl Log {
             tail.buf.extend_from_slice(record.bytes());
             tail.next_tid = tail.next_tid.max(record.tid() + 1);
             on_append(lsn);
-            seal(&mut tail.buf[at..], lsn, prev_lsn, record.tail_crc());
+            seal(&mut tail.buf[at..], lsn, prev_lsn);
             return Ok(lsn);
         }
     }
