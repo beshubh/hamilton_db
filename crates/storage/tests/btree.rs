@@ -890,19 +890,23 @@ fn split_stops_at_a_parent_with_room() {
     f.bpm.start_tracing();
     assert!(f.tree.insert(&between(n), rid(n)).unwrap());
     let trace = f.bpm.take_trace();
-    let PageAccess::New(right) = trace[7] else {
+    let PageAccess::New(right) = trace[9] else {
         panic!("no new leaf in {trace:?}");
     };
     assert_eq!(
         trace,
         [
+            // The optimistic attempt finds the leaf full.
             PageAccess::Read(f.header_page_id),
             PageAccess::Read(root),
             PageAccess::Read(l1),
             PageAccess::Write(l1),
-            // The root has room for a separator, so the header page is
-            // released once the root is latched and it stays the root.
-            PageAccess::Write(f.header_page_id),
+            // The root, the leaf's parent, has room for the separator, so
+            // only it and the leaf are write-latched; the header page is
+            // only read.
+            PageAccess::Read(f.header_page_id),
+            PageAccess::Read(root),
+            PageAccess::Read(l1),
             PageAccess::Write(root),
             PageAccess::Write(l1),
             PageAccess::New(right),
