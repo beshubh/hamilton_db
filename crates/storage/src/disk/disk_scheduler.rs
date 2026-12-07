@@ -1,8 +1,10 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use common::PageId;
+use parking_lot::{Condvar, Mutex};
 
 use crate::disk::disk_manager::DiskManager;
 use crate::error::{Result, StorageError};
@@ -41,8 +43,10 @@ impl<T> DiskFuture<T> {
     }
 }
 
-/// Number of workers a `DiskScheduler` starts with `new`.
-pub const DEFAULT_NUM_WORKERS: usize = 4;
+/// Number of workers a `DiskScheduler` starts with `new`. Each waits for one
+/// I/O at a time, and with direct I/O a write waits for the disk, so this
+/// many writes are all a checkpoint has in flight.
+pub const DEFAULT_NUM_WORKERS: usize = 16;
 
 /// Runs disk I/O on background threads so callers such as the buffer pool can
 /// queue a request and wait on it without holding their own locks.
@@ -52,11 +56,74 @@ pub const DEFAULT_NUM_WORKERS: usize = 4;
 /// order they were scheduled: a read always sees an earlier write to the
 /// same page, and a delete cannot overtake one. Requests for pages on
 /// different queues run in parallel, in no set order.
+///
+/// The exception is a background write (`write_page_in_background`), which
+/// lets up to `URGENT_FIRST` other requests on its queue go first, even later
+/// ones, so that a thread waiting for a read is seldom held up by writes
+/// nobody waits for urgently. While one is queued its page may have no other
+/// request but a write of the same bytes.
 pub struct DiskScheduler {
-    /// One per worker. Emptied only while dropping, to close the queues
-    /// before joining.
-    senders: Vec<Sender<DiskRequest>>,
+    queues: Vec<Arc<Queue>>,
     workers: Vec<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Queue {
+    pending: Mutex<Pending>,
+    ready: Condvar,
+}
+
+/// Urgent requests a worker runs before a waiting background write. Not
+/// more: a background write holds its page's latch, and the checkpoint waits
+/// for it.
+const URGENT_FIRST: usize = 4;
+
+#[derive(Default)]
+struct Pending {
+    urgent: VecDeque<DiskRequest>,
+    background: VecDeque<DiskRequest>,
+    /// Urgent requests run since a background write was queued or run.
+    overtaken: usize,
+    closed: bool,
+}
+
+impl Queue {
+    fn push(&self, request: DiskRequest, background: bool) {
+        let mut pending = self.pending.lock();
+        if background {
+            pending.background.push_back(request);
+        } else {
+            pending.urgent.push_back(request);
+        }
+        self.ready.notify_one();
+    }
+
+    /// The next request, or `None` once the queue is closed and empty.
+    fn pop(&self) -> Option<DiskRequest> {
+        let mut pending = self.pending.lock();
+        loop {
+            let background_due = pending.overtaken >= URGENT_FIRST || pending.urgent.is_empty();
+            if background_due && let Some(request) = pending.background.pop_front() {
+                pending.overtaken = 0;
+                return Some(request);
+            }
+            if let Some(request) = pending.urgent.pop_front() {
+                if !pending.background.is_empty() {
+                    pending.overtaken += 1;
+                }
+                return Some(request);
+            }
+            if pending.closed {
+                return None;
+            }
+            self.ready.wait(&mut pending);
+        }
+    }
+
+    fn close(&self) {
+        self.pending.lock().closed = true;
+        self.ready.notify_one();
+    }
 }
 
 impl DiskScheduler {
@@ -71,28 +138,41 @@ impl DiskScheduler {
             num_workers > 0,
             "a disk scheduler needs at least one worker"
         );
-        let (senders, workers) = (0..num_workers)
+        let (queues, workers) = (0..num_workers)
             .map(|i| {
-                let (sender, receiver) = mpsc::channel();
+                let queue = Arc::new(Queue::default());
                 let disk_manager = Arc::clone(&disk_manager);
-                let worker = thread::Builder::new()
-                    .name(format!("disk-scheduler-{i}"))
-                    .spawn(move || run_worker(&disk_manager, receiver))
-                    .expect("failed to spawn disk scheduler thread");
-                (sender, worker)
+                let worker = {
+                    let queue = Arc::clone(&queue);
+                    thread::Builder::new()
+                        .name(format!("disk-scheduler-{i}"))
+                        .spawn(move || run_worker(&disk_manager, &queue))
+                        .expect("failed to spawn disk scheduler thread")
+                };
+                (queue, worker)
             })
             .unzip();
-        Self { senders, workers }
+        Self { queues, workers }
     }
 
     /// Queues a read of `page_id`. The future yields the page contents.
     pub fn read_page(&self, page_id: PageId) -> DiskFuture<PageData> {
-        self.schedule(page_id, |done| DiskRequest::Read { page_id, done })
+        self.schedule(page_id, false, |done| DiskRequest::Read { page_id, done })
     }
 
     /// Queues a write of `data` to `page_id`.
     pub fn write_page(&self, page_id: PageId, data: PageData) -> DiskFuture<()> {
-        self.schedule(page_id, |done| DiskRequest::Write {
+        self.schedule(page_id, false, |done| DiskRequest::Write {
+            page_id,
+            data,
+            done,
+        })
+    }
+
+    /// `write_page`, but behind every other request on its queue, even later
+    /// ones. See the type's docs for what that asks of the caller.
+    pub fn write_page_in_background(&self, page_id: PageId, data: PageData) -> DiskFuture<()> {
+        self.schedule(page_id, true, |done| DiskRequest::Write {
             page_id,
             data,
             done,
@@ -102,19 +182,20 @@ impl DiskScheduler {
     /// Queues freeing `page_id` on disk. Goes through the page's queue so it
     /// cannot overtake an earlier write to the same page.
     pub fn deallocate_page(&self, page_id: PageId) -> DiskFuture<()> {
-        self.schedule(page_id, |done| DiskRequest::Delete { page_id, done })
+        self.schedule(page_id, false, |done| DiskRequest::Delete { page_id, done })
     }
 
     fn schedule<T>(
         &self,
         page_id: PageId,
+        background: bool,
         make: impl FnOnce(Sender<Result<T>>) -> DiskRequest,
     ) -> DiskFuture<T> {
         let (done, rx) = mpsc::channel();
-        let queue = page_id.rem_euclid(self.senders.len() as PageId) as usize;
+        let queue = page_id.rem_euclid(self.queues.len() as PageId) as usize;
         // If the worker has died, `done` is dropped with the request and
         // `wait` reports the error.
-        let _ = self.senders[queue].send(make(done));
+        self.queues[queue].push(make(done), background);
         DiskFuture { rx }
     }
 }
@@ -122,16 +203,17 @@ impl DiskScheduler {
 impl Drop for DiskScheduler {
     /// Lets the workers finish every queued request, then joins them.
     fn drop(&mut self) {
-        self.senders.clear();
+        for queue in &self.queues {
+            queue.close();
+        }
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
     }
 }
 
-fn run_worker(disk_manager: &DiskManager, receiver: Receiver<DiskRequest>) {
-    // `recv` fails once the sender is gone, i.e. the scheduler was dropped.
-    while let Ok(request) = receiver.recv() {
+fn run_worker(disk_manager: &DiskManager, queue: &Queue) {
+    while let Some(request) = queue.pop() {
         // The caller may have dropped its future; that is not an error.
         match request {
             DiskRequest::Read { page_id, done } => {
@@ -278,6 +360,26 @@ mod tests {
         drop(stall);
         assert_eq!(stalled.wait().unwrap(), page_filled(0));
         assert_eq!(same_queue.wait().unwrap(), page_filled(2));
+    }
+
+    #[test]
+    fn background_writes_wait_for_other_requests() {
+        let dir = TempDir::new().unwrap();
+        let dm = Arc::new(DiskManager::new(dir.path().join("test.db")).unwrap());
+        let scheduler = DiskScheduler::with_workers(Arc::clone(&dm), 1);
+        scheduler.write_page(0, page_filled(0)).wait().unwrap();
+        scheduler.write_page(1, page_filled(1)).wait().unwrap();
+
+        let stall = stall_io(&dm, 0);
+        let stalled = scheduler.read_page(0);
+        stall.wait_started();
+        let background = scheduler.write_page_in_background(1, page_filled(2));
+        let read = scheduler.read_page(1);
+        drop(stall);
+        stalled.wait().unwrap();
+        assert_eq!(read.wait().unwrap(), page_filled(1));
+        background.wait().unwrap();
+        assert_eq!(scheduler.read_page(1).wait().unwrap(), page_filled(2));
     }
 
     #[test]

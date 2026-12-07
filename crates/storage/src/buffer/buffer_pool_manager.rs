@@ -1313,10 +1313,12 @@ mod tests {
         // The victim's first write waits for `first`, its second for `second`.
         let (first, first_rx) = std::sync::mpsc::channel::<()>();
         let (second, second_rx) = std::sync::mpsc::channel::<()>();
+        let (gated, gated_rx) = std::sync::mpsc::channel::<()>();
         let gates = Mutex::new(vec![second_rx, first_rx]);
         dm.set_before_io(move |page_id| {
             let gate = (page_id == victim).then(|| gates.lock().pop()).flatten();
             if let Some(gate) = gate {
+                let _ = gated.send(());
                 let _ = gate.recv();
             }
         });
@@ -1324,8 +1326,10 @@ mod tests {
             let bpm = Arc::clone(&bpm);
             thread::spawn(move || bpm.checked_read_page(wanted, AccessType::Unknown).map(drop))
         };
-        let other = Arc::clone(&bpm);
-        within_timeout(move || wait_for_pins(&other, victim, 1));
+        // The flush's write must queue behind the loader's, not race it.
+        gated_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         let flusher = {
             let bpm = Arc::clone(&bpm);
             thread::spawn(move || bpm.flush_page(victim).unwrap())

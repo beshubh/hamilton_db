@@ -119,7 +119,14 @@ impl ReadPageGuard {
         disk_scheduler: &DiskScheduler,
         log: &Log,
     ) -> Result<Option<PendingFlush>> {
-        let write = queue_write(self.page_id, &self.frame, self.buf(), disk_scheduler, log)?;
+        let write = queue_write(
+            self.page_id,
+            &self.frame,
+            self.buf(),
+            disk_scheduler,
+            log,
+            true,
+        )?;
         Ok(write.map(|write| PendingFlush { guard: self, write }))
     }
 
@@ -313,7 +320,7 @@ pub(crate) fn flush_page(
     disk_scheduler: &DiskScheduler,
     log: &Log,
 ) -> Result<()> {
-    if let Some(write) = queue_write(page_id, frame, data, disk_scheduler, log)? {
+    if let Some(write) = queue_write(page_id, frame, data, disk_scheduler, log, false)? {
         write.wait()?;
         frame.mark_clean();
     }
@@ -322,13 +329,16 @@ pub(crate) fn flush_page(
 
 /// Queues a write of the page if it is dirty, once the log is durable up to
 /// the page's LSN. The caller marks it clean once the write is done, holding
-/// the latch until then (see `flush_page`).
+/// the latch until then (see `flush_page`). A `background` write can be
+/// overtaken by any request for the page, which the latch rules out but for
+/// another write of these bytes.
 fn queue_write(
     page_id: PageId,
     frame: &FrameHeader,
     data: &PageBuf,
     disk_scheduler: &DiskScheduler,
     log: &Log,
+    background: bool,
 ) -> Result<Option<DiskFuture<()>>> {
     if !frame.is_dirty() {
         return Ok(None);
@@ -336,7 +346,11 @@ fn queue_write(
     log.flush_to(page_lsn(data))?;
     let mut data = Box::new(IoPage(data.0));
     stamp_checksum(page_id, &mut data);
-    Ok(Some(disk_scheduler.write_page(page_id, data)))
+    Ok(Some(if background {
+        disk_scheduler.write_page_in_background(page_id, data)
+    } else {
+        disk_scheduler.write_page(page_id, data)
+    }))
 }
 
 #[cfg(test)]
