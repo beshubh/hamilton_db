@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use common::{FIRST_TXN_ID, Lsn, TxnId};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
 use crate::disk::fs::{Fs, FsFile};
 use crate::error::{Result, StorageError};
@@ -46,6 +46,8 @@ const SCAN_CHUNK: usize = 64 << 10;
 
 /// The log. `flush_to` is group commit without a thread: the first caller
 /// whose record is not durable writes and syncs the whole tail for everyone.
+/// The others wait on `synced` rather than queue on `io`: queued, they would
+/// learn one at a time that the sync covered them, behind later syncs.
 /// Lock order is `io`, then `tail`, then `segments`; `append` never holds
 /// `tail` while it waits for `io`.
 pub struct Log {
@@ -57,6 +59,9 @@ pub struct Log {
     tail: Mutex<Tail>,
     /// Held by the caller writing a batch.
     io: Mutex<Io>,
+    /// Signalled, under `waiting`, whenever `io` is released.
+    synced: Condvar,
+    waiting: Mutex<()>,
     /// Every segment, oldest first. Only a caller holding `io` adds one, and
     /// the last, which batches go to, is never removed.
     segments: RwLock<Vec<Segment>>,
@@ -154,6 +159,8 @@ impl Log {
                 batch: Vec::with_capacity(BUFFER_SIZE),
                 segment: last,
             }),
+            synced: Condvar::new(),
+            waiting: Mutex::new(()),
             segments: RwLock::new(segments),
             durable_end: AtomicU64::new(end),
             failed: AtomicBool::new(false),
@@ -203,11 +210,32 @@ impl Log {
     /// every record before it. `lsn` must be a record already appended, or
     /// `INVALID_LSN`, which is always durable.
     pub fn flush_to(&self, lsn: Lsn) -> Result<()> {
-        self.check_failed()?;
-        if self.durable_end.load(Ordering::Acquire) > lsn {
-            return Ok(());
+        loop {
+            self.check_failed()?;
+            if self.durable_end.load(Ordering::Acquire) > lsn {
+                return Ok(());
+            }
+            let Some(io) = self.io.try_lock() else {
+                let mut waiting = self.waiting.lock();
+                if self.io.is_locked() {
+                    self.synced.wait(&mut waiting);
+                }
+                continue;
+            };
+            let flushed = self.flush_locked(io, lsn);
+            self.wake_waiters();
+            return flushed;
         }
-        let mut io = self.io.lock();
+    }
+
+    /// Call after releasing `io`. Taking `waiting` orders this after any
+    /// waiter's `is_locked`, so none misses it.
+    fn wake_waiters(&self) {
+        let _waiting = self.waiting.lock();
+        self.synced.notify_all();
+    }
+
+    fn flush_locked(&self, mut io: MutexGuard<'_, Io>, lsn: Lsn) -> Result<()> {
         self.check_failed()?;
         if self.durable_end.load(Ordering::Acquire) > lsn {
             return Ok(());
@@ -317,6 +345,7 @@ impl Log {
             // Already swapped out of the tail: once the batch holding it is
             // done, it is in its segment.
             drop(self.io.lock());
+            self.wake_waiters();
             self.check_failed()?;
             let (segment, end) = self.segment_holding(lsn).ok_or_else(|| no_record(lsn))?;
             if lsn + HEADER_SIZE as Lsn > end {
