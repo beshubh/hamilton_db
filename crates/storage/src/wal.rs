@@ -21,6 +21,7 @@ pub use op::PageOp;
 pub use txn_log::TxnLog;
 
 use crate::buffer::buffer_pool_manager::BufferPoolManager;
+use crate::buffer::flusher::Flusher;
 use crate::disk::disk_manager::DiskManager;
 use crate::disk::fs::{Fs, OsFs};
 use crate::error::Result;
@@ -41,18 +42,28 @@ pub const SEGMENT_SIZE: u64 = 64 << 20;
 /// and the log under random writes.
 pub const CHECKPOINT_SEGMENTS: u64 = 16;
 
-/// An open database: its buffer pool, and the thread that takes its
-/// checkpoints. Dropping it stops the thread and writes nothing, as a crash
-/// would; `close` takes a sharp checkpoint first.
+/// An open database: its buffer pool, and the threads that take its
+/// checkpoints and flush its pages. Dropping it stops the threads and writes
+/// nothing more, as a crash would; `close` takes a sharp checkpoint first.
 pub struct Storage {
     pub bpm: Arc<BufferPoolManager>,
     checkpointer: Option<Checkpointer>,
+    flusher: Option<Flusher>,
 }
 
 impl Storage {
+    /// Starts a thread that writes back the pages the buffer pool will evict
+    /// next, so that misses find clean frames (`buffer::flusher`).
+    pub fn start_flusher(&mut self) {
+        if self.flusher.is_none() {
+            self.flusher = Some(Flusher::start(Arc::clone(&self.bpm)));
+        }
+    }
+
     /// Stops the checkpoints and takes a sharp one, so the next open has
     /// nothing to redo. Nothing else may still be changing pages.
     pub fn close(mut self) -> Result<()> {
+        drop(self.flusher.take());
         drop(self.checkpointer.take());
         self.bpm.checkpoint()
     }
@@ -92,12 +103,15 @@ pub fn open_with(
     let log = Log::open(fs, path.with_extension("log"), segment_size)?;
     let bpm = Arc::new(BufferPoolManager::new(pool_size, disk, log));
     recovery::recover(&bpm)?;
-    let checkpointer = checkpoint_interval
-        .map(|interval| {
-            let log_growth = segment_size.saturating_mul(CHECKPOINT_SEGMENTS);
-            Checkpointer::start(Arc::clone(&bpm), interval, log_growth)
-        });
-    Ok(Storage { bpm, checkpointer })
+    let checkpointer = checkpoint_interval.map(|interval| {
+        let log_growth = segment_size.saturating_mul(CHECKPOINT_SEGMENTS);
+        Checkpointer::start(Arc::clone(&bpm), interval, log_growth)
+    });
+    Ok(Storage {
+        bpm,
+        checkpointer,
+        flusher: None,
+    })
 }
 
 /// Stops the process on a failure that leaves a change in memory the log

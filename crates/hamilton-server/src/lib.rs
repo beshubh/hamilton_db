@@ -7,5 +7,5 @@ pub mod database;
 mod extended;
 mod server;
 
-pub use database::{Database, Session};
+pub use database::{Database, Options, Session};
 pub use server::{DEFAULT_PORT, Server, ShutdownHandle};

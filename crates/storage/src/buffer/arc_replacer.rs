@@ -116,6 +116,10 @@ impl ArcState {
         );
     }
 
+    fn prefers_mfu(&self) -> bool {
+        self.mru.len() < self.mru_target_size
+    }
+
     /// See [`ArcReplacer::set_evictable`].
     fn set_evictable(&mut self, frame_id: FrameId, set_evictable: bool) {
         let Some(frame) = self.alive_map.get_mut(&frame_id) else {
@@ -132,11 +136,37 @@ impl ArcState {
         }
     }
 
-    /// Evicts the oldest evictable frame from `mru` (or `mfu` when `from_mfu`)
-    /// into the matching ghost list.
-    fn try_evict(&mut self, from_mfu: bool) -> Option<FrameId> {
+    /// The evictable frames of `mru` (or `mfu` when `from_mfu`), oldest
+    /// first.
+    fn evictable(&self, from_mfu: bool) -> impl Iterator<Item = FrameId> + '_ {
         let alive = if from_mfu { &self.mfu } else { &self.mru };
-        let frame_id = *alive.iter().find(|f| self.alive_map[f].evictable)?;
+        alive
+            .iter()
+            .copied()
+            .filter(|f| self.alive_map[f].evictable)
+    }
+
+    /// Evicts from `mru` (or `mfu` when `from_mfu`) into the matching ghost
+    /// list the oldest of its first `scan` evictable frames that is
+    /// `wanted`, or the oldest evictable frame if none is.
+    fn try_evict(
+        &mut self,
+        from_mfu: bool,
+        scan: usize,
+        wanted: &dyn Fn(FrameId) -> bool,
+    ) -> Option<FrameId> {
+        let frame_id = {
+            let mut evictable = self.evictable(from_mfu);
+            let oldest = evictable.next()?;
+            if wanted(oldest) {
+                oldest
+            } else {
+                evictable
+                    .take(scan.saturating_sub(1))
+                    .find(|&f| wanted(f))
+                    .unwrap_or(oldest)
+            }
+        };
 
         let mut frame = self.alive_map.remove(&frame_id).unwrap();
         if from_mfu {
@@ -179,11 +209,32 @@ impl ArcReplacer {
     ///
     /// Returns the evicted frame id, or `None` if nothing can be evicted.
     pub fn evict(&self) -> Option<FrameId> {
+        self.evict_preferring(0, |_| true)
+    }
+
+    /// `evict`, but takes the oldest `wanted` frame among the first `scan`
+    /// evictable ones of the side it evicts from, if there is one.
+    pub fn evict_preferring(
+        &self,
+        scan: usize,
+        wanted: impl Fn(FrameId) -> bool,
+    ) -> Option<FrameId> {
         let mut state = self.state.lock();
-        let prefer_mfu = state.mru.len() < state.mru_target_size;
+        let prefer_mfu = state.prefers_mfu();
         state
-            .try_evict(prefer_mfu)
-            .or_else(|| state.try_evict(!prefer_mfu))
+            .try_evict(prefer_mfu, scan, &wanted)
+            .or_else(|| state.try_evict(!prefer_mfu, scan, &wanted))
+    }
+
+    /// Appends to `out` the first `n` frames `evict` would take, in order,
+    /// if nothing is accessed meanwhile.
+    pub fn coldest(&self, n: usize, out: &mut Vec<FrameId>) {
+        let state = self.state.lock();
+        let prefer_mfu = state.prefers_mfu();
+        for from_mfu in [prefer_mfu, !prefer_mfu] {
+            let wanted = n.saturating_sub(out.len());
+            out.extend(state.evictable(from_mfu).take(wanted));
+        }
     }
 
     /// Records an access to `frame_id` holding `page_id`. A hit in any list
@@ -291,6 +342,36 @@ mod tests {
         }
         r.set_evictable(0, false);
         assert_eq!(r.evict(), Some(1));
+    }
+
+    #[test]
+    fn evict_preferring_takes_the_oldest_wanted_frame_within_the_scan() {
+        let r = ArcReplacer::new(4);
+        for f in 0..4 {
+            access(&r, f, 100 + f);
+            r.set_evictable(f, true);
+        }
+        assert_eq!(r.evict_preferring(3, |f| f == 2), Some(2));
+        assert_eq!(r.evict_preferring(2, |f| f == 3), Some(0));
+        assert_eq!(r.evict_preferring(2, |_| false), Some(1));
+        assert_eq!(r.size(), 1);
+    }
+
+    #[test]
+    fn coldest_lists_frames_in_eviction_order() {
+        let r = ArcReplacer::new(4);
+        for f in 0..4 {
+            access(&r, f, 100 + f);
+            r.set_evictable(f, true);
+        }
+        access(&r, 0, 100); // frame 0 moves to mfu
+        r.set_evictable(2, false);
+        let mut coldest = Vec::new();
+        r.coldest(3, &mut coldest);
+        assert_eq!(coldest, [1, 3, 0]);
+        for &f in &coldest {
+            assert_eq!(r.evict(), Some(f));
+        }
     }
 
     #[test]

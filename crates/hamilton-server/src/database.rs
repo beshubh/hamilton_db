@@ -13,9 +13,33 @@ use common::{DataType, Value};
 use parser::Statement;
 use planner::{Described, EngineError, ExecutionEngine, Output, TransactionStatus};
 use storage::Storage;
-use storage::buffer::buffer_pool_manager::DEFAULT_POOL_SIZE;
-use storage::disk::fs::OsFs;
+use storage::buffer::buffer_pool_manager::{BufferPoolManager, DEFAULT_POOL_SIZE};
+use storage::disk::fs::{DirectOsFs, Fs, OsFs};
 use storage::wal::{CHECKPOINT_INTERVAL, SEGMENT_SIZE};
+
+/// How `Database::open_with` opens a database.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Frames in the buffer pool.
+    pub pool_size: usize,
+    /// Log growth that starts a new log segment.
+    pub log_segment_size: u64,
+    /// Reads and writes the db file around the OS page cache.
+    pub direct_io: bool,
+    /// Runs the background page flusher.
+    pub flusher: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            pool_size: DEFAULT_POOL_SIZE,
+            log_segment_size: SEGMENT_SIZE,
+            direct_io: false,
+            flusher: false,
+        }
+    }
+}
 
 pub struct Database {
     storage: Storage,
@@ -32,25 +56,27 @@ impl Database {
     /// `.meta` file and log segments sit next to it. Fails if another
     /// process has it open.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(path, DEFAULT_POOL_SIZE, SEGMENT_SIZE)
+        Self::open_with(path, &Options::default())
     }
 
-    /// `open` with `pool_size` frames in the buffer pool, starting a log
-    /// segment, and taking a checkpoint, each time the log grows by
-    /// `log_segment_size` bytes.
-    pub fn open_with(
-        path: impl AsRef<Path>,
-        pool_size: usize,
-        log_segment_size: u64,
-    ) -> Result<Self> {
+    /// `open` as `options` say.
+    pub fn open_with(path: impl AsRef<Path>, options: &Options) -> Result<Self> {
         let started = Instant::now();
-        let storage = storage::open_with(
-            Arc::new(OsFs),
+        let fs: Arc<dyn Fs> = if options.direct_io {
+            Arc::new(DirectOsFs)
+        } else {
+            Arc::new(OsFs)
+        };
+        let mut storage = storage::open_with(
+            fs,
             path,
-            pool_size,
+            options.pool_size,
             Some(CHECKPOINT_INTERVAL),
-            log_segment_size,
+            options.log_segment_size,
         )?;
+        if options.flusher {
+            storage.start_flusher();
+        }
         log::info!("recovered in {} ms", started.elapsed().as_millis());
         let catalog = Arc::new(Catalog::open(Arc::clone(&storage.bpm))?);
         let root = ExecutionEngine::new(Arc::clone(&catalog));
@@ -80,6 +106,10 @@ impl Database {
 
     pub fn catalog(&self) -> &Arc<Catalog> {
         &self.catalog
+    }
+
+    pub fn buffer_pool(&self) -> &Arc<BufferPoolManager> {
+        &self.storage.bpm
     }
 
     /// A new session, outside a transaction block.

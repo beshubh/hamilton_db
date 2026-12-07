@@ -1,8 +1,10 @@
 use anyhow::{Context, bail};
 
-use hamilton_server::{DEFAULT_PORT, Database, Server};
-use storage::buffer::buffer_pool_manager::DEFAULT_POOL_SIZE;
-use storage::wal::SEGMENT_SIZE;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hamilton_server::{DEFAULT_PORT, Database, Options, Server};
+use storage::buffer::buffer_pool_manager::{BufferPoolManager, PoolStats};
 
 // glibc's malloc spends a fifth of a busy server's CPU on its arena locks
 // with a thread per connection.
@@ -11,7 +13,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "\
 usage: hamilton-server [--host HOST] [--port PORT] [--pool-size FRAMES]
-                       [--log-segment-size BYTES] [FILE]
+                       [--log-segment-size BYTES] [--direct-io] [--flusher]
+                       [FILE]
 
 Serves the database in FILE (default hamilton.db, created if missing) over
 the Postgres wire protocol until Ctrl-C or SIGTERM.
@@ -23,8 +26,13 @@ the Postgres wire protocol until Ctrl-C or SIGTERM.
   --log-segment-size BYTES   log growth that starts a new log segment
                              (default 64 MiB, at least 65536); a checkpoint
                              follows every 16 segments
+  --direct-io                read and write the database file around the OS
+                             page cache
+  --flusher                  write back pages about to be evicted on a
+                             background thread
 
-Set HAMILTON_LOG to error, warn, info, debug or trace to log to stderr.";
+Set HAMILTON_LOG to error, warn, info, debug or trace to log to stderr; at
+info and above the buffer pool's I/O is logged every 10 seconds.";
 
 /// Writes `log` records to stderr. Off unless HAMILTON_LOG is set, not
 /// RUST_LOG: a test runner that reads only the startup line would inherit a
@@ -67,8 +75,7 @@ fn init_logging() -> anyhow::Result<()> {
 struct Args {
     host: String,
     port: u16,
-    pool_size: usize,
-    log_segment_size: u64,
+    options: Options,
     file: String,
 }
 
@@ -76,8 +83,7 @@ fn parse_args() -> anyhow::Result<Args> {
     let mut args = Args {
         host: "127.0.0.1".to_owned(),
         port: DEFAULT_PORT,
-        pool_size: DEFAULT_POOL_SIZE,
-        log_segment_size: SEGMENT_SIZE,
+        options: Options::default(),
         file: "hamilton.db".to_owned(),
     };
     let mut file = None;
@@ -93,11 +99,15 @@ fn parse_args() -> anyhow::Result<Args> {
                 let port = iter.next().context("--port needs a value")?;
                 args.port = port.parse().with_context(|| format!("bad port {port:?}"))?;
             }
-            "--pool-size" => args.pool_size = at_least(iter.next(), "--pool-size", MIN_POOL_SIZE)?,
+            "--pool-size" => {
+                args.options.pool_size = at_least(iter.next(), "--pool-size", MIN_POOL_SIZE)?
+            }
             "--log-segment-size" => {
-                args.log_segment_size =
+                args.options.log_segment_size =
                     at_least(iter.next(), "--log-segment-size", MIN_LOG_SEGMENT_SIZE)?
             }
+            "--direct-io" => args.options.direct_io = true,
+            "--flusher" => args.options.flusher = true,
             flag if flag.starts_with('-') => bail!("unknown option {flag}\n\n{USAGE}"),
             _ if file.is_some() => bail!("more than one database file given\n\n{USAGE}"),
             _ => file = Some(arg),
@@ -126,11 +136,37 @@ fn at_least<T: std::str::FromStr + PartialOrd + std::fmt::Display>(
     }
 }
 
+fn log_pool_stats(bpm: &BufferPoolManager) {
+    const EVERY: Duration = Duration::from_secs(10);
+    let mut last = bpm.stats();
+    loop {
+        std::thread::sleep(EVERY);
+        let now = bpm.stats();
+        let rate = |f: fn(&PoolStats) -> u64| (f(&now) - f(&last)) / EVERY.as_secs();
+        log::info!(
+            "pool/s: {} evictions, {} victims written by misses, {} pages by the flusher; \
+             disk {} reads, {} writes",
+            rate(|s| s.evictions),
+            rate(|s| s.victim_writes),
+            rate(|s| s.flusher_writes),
+            rate(|s| s.disk_reads),
+            rate(|s| s.disk_writes),
+        );
+        last = now;
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let args = parse_args()?;
     init_logging()?;
-    let db = Database::open_with(&args.file, args.pool_size, args.log_segment_size)
+    let db = Database::open_with(&args.file, &args.options)
         .with_context(|| format!("opening {}", args.file))?;
+    if log::log_enabled!(log::Level::Info) {
+        let bpm = Arc::clone(db.buffer_pool());
+        std::thread::Builder::new()
+            .name("pool-stats".into())
+            .spawn(move || log_pool_stats(&bpm))?;
+    }
     let server = Server::bind(db, (args.host.as_str(), args.port))
         .with_context(|| format!("listening on {}:{}", args.host, args.port))?;
     let handle = server.shutdown_handle();

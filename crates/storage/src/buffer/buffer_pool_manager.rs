@@ -1,5 +1,8 @@
 use crate::{
-    buffer::arc_replacer::{AccessType, ArcReplacer},
+    buffer::{
+        arc_replacer::{AccessType, ArcReplacer},
+        flusher::{COLD_WINDOW, FlushSignal, IN_FLIGHT},
+    },
     disk::{disk_manager::DiskManager, disk_scheduler::DiskScheduler},
     error::{Result, StorageError},
     page::{
@@ -168,6 +171,31 @@ pub(crate) struct BufferPoolManagerState {
 /// The buffer pool latch. Page guards hold a clone so they can unpin under it.
 pub(crate) type BpmLatch = Arc<Mutex<BufferPoolManagerState>>;
 
+/// What the pool has done since it opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    /// Frames taken from the replacer for another page.
+    pub evictions: u64,
+    /// Dirty victims a miss wrote back itself.
+    pub victim_writes: u64,
+    /// Pages the flusher wrote.
+    pub flusher_writes: u64,
+    /// Pages read from and written to the db file, by anyone.
+    pub disk_reads: u64,
+    pub disk_writes: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    evictions: AtomicU64,
+    victim_writes: AtomicU64,
+    flusher_writes: AtomicU64,
+}
+
+/// Evictable frames a miss looks through for a clean victim while the
+/// flusher runs.
+const CLEAN_VICTIM_SCAN: usize = 64;
+
 /// Caches disk pages in a fixed number of in-memory frames.
 ///
 /// Callers get pages through page guards, which keep the frame pinned and
@@ -201,6 +229,8 @@ pub struct BufferPoolManager {
     disk_manager: Arc<DiskManager>,
     log: Arc<Log>,
     checkpoints: Checkpoints,
+    flush_signal: FlushSignal,
+    counters: Counters,
 }
 
 impl BufferPoolManager {
@@ -234,6 +264,8 @@ impl BufferPoolManager {
             disk_manager,
             log: Arc::new(log),
             checkpoints: Checkpoints::default(),
+            flush_signal: FlushSignal::default(),
+            counters: Counters::default(),
         }
     }
 
@@ -259,6 +291,21 @@ impl BufferPoolManager {
 
     pub(crate) fn checkpoints(&self) -> &Checkpoints {
         &self.checkpoints
+    }
+
+    pub(crate) fn flush_signal(&self) -> &FlushSignal {
+        &self.flush_signal
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        let count = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        PoolStats {
+            evictions: count(&self.counters.evictions),
+            victim_writes: count(&self.counters.victim_writes),
+            flusher_writes: count(&self.counters.flusher_writes),
+            disk_reads: self.disk_manager.num_reads() as u64,
+            disk_writes: self.disk_manager.num_writes() as u64,
+        }
     }
 
     /// The page id `new_page` hands out next.
@@ -487,7 +534,7 @@ impl BufferPoolManager {
         let batch_size = (self.num_frames / 8).clamp(1, 64);
         let mut busy = Vec::new();
         for batch in page_ids.chunks(batch_size) {
-            busy.extend(self.flush_batch(batch)?);
+            self.flush_batch(batch, &mut busy)?;
         }
         for page_id in busy {
             self.flush_page(page_id)?;
@@ -497,9 +544,10 @@ impl BufferPoolManager {
 
     /// Writes the dirty pages among `page_ids` at once. Each page's read latch
     /// is held until its write is done, so only latches that are free are
-    /// taken: waiting for one while holding others could deadlock. Returns the
-    /// pages whose latch a writer held, for the caller to flush one at a time.
-    fn flush_batch(&self, page_ids: &[PageId]) -> Result<Vec<PageId>> {
+    /// taken: waiting for one while holding others could deadlock. Adds the
+    /// pages whose latch a writer held to `busy`, for the caller to flush one
+    /// at a time, and returns how many pages it wrote.
+    fn flush_batch(&self, page_ids: &[PageId], busy: &mut Vec<PageId>) -> Result<usize> {
         let frames: Vec<_> = {
             let state = self.latch.lock();
             page_ids
@@ -507,7 +555,6 @@ impl BufferPoolManager {
                 .filter_map(|&page_id| Some((page_id, self.pin_for_flush(&state, page_id)?)))
                 .collect()
         };
-        let mut busy = Vec::new();
         let mut writes = Vec::new();
         let mut queued = Ok(());
         for (page_id, frame) in frames {
@@ -528,12 +575,35 @@ impl BufferPoolManager {
                 }
             }
         }
+        let written = writes.len();
         // Waits on every write, even after one fails.
         writes
             .into_iter()
             .map(PendingFlush::wait)
             .fold(queued, Result::and)?;
-        Ok(busy)
+        Ok(written)
+    }
+
+    /// Writes the dirty pages among the `COLD_WINDOW` frames the replacer
+    /// would evict next, `IN_FLIGHT` at a time, skipping any in use. Their
+    /// place in the replacer does not change. `cold` is scratch space.
+    pub(crate) fn flush_cold_end(&self, cold: &mut Vec<FrameId>) -> Result<()> {
+        cold.clear();
+        self.replacer.coldest(COLD_WINDOW, cold);
+        let dirty: Vec<PageId> = cold
+            .iter()
+            .map(|&frame_id| self.frame(frame_id))
+            .filter(|frame| frame.is_dirty())
+            .filter_map(|frame| frame.page_id())
+            .collect();
+        let mut busy = Vec::new();
+        for batch in dirty.chunks(IN_FLIGHT) {
+            let written = self.flush_batch(batch, &mut busy)?;
+            self.counters
+                .flusher_writes
+                .fetch_add(written as u64, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Pins the page's frame for a flush, or returns `None` if the page is not
@@ -596,19 +666,31 @@ impl BufferPoolManager {
                 state.page_table.remove(&page_id);
             }
 
-            let Some(frame_id) = state
-                .free_frames
-                .pop_front()
-                .or_else(|| self.replacer.evict())
-            else {
+            let Some(frame_id) = state.free_frames.pop_front().or_else(|| self.evict()) else {
                 return Err(StorageError::NoFreeFrame);
             };
             if self.frame(frame_id).is_dirty() {
+                self.flush_signal.wake();
                 self.write_back_victim(frame_id, state)?;
                 continue;
             }
             return self.load_page(page_id, frame_id, access_type, load, state);
         }
+    }
+
+    /// Takes a frame from the replacer: a clean one if the flusher runs and
+    /// one is near the cold end.
+    fn evict(&self) -> Option<FrameId> {
+        let victim = if self.flush_signal.is_running() {
+            self.replacer
+                .evict_preferring(CLEAN_VICTIM_SCAN, |f| !self.frame(f).is_dirty())
+        } else {
+            self.replacer.evict()
+        };
+        if victim.is_some() {
+            self.counters.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        victim
     }
 
     /// Writes an evicted dirty frame to disk with only its frame latch held.
@@ -629,7 +711,10 @@ impl BufferPoolManager {
         // waiting here could deadlock with a thread that holds this one and
         // wants them. A page in use is a poor victim anyway.
         let written = match frame.try_get_data() {
-            Some(data) => flush_page(page_id, frame, &data, &self.disk_scheduler, &self.log),
+            Some(data) => {
+                self.counters.victim_writes.fetch_add(1, Ordering::Relaxed);
+                flush_page(page_id, frame, &data, &self.disk_scheduler, &self.log)
+            }
             None => Ok(()),
         };
 
