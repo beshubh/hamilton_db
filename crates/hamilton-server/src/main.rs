@@ -4,6 +4,11 @@ use hamilton_server::{DEFAULT_PORT, Database, Server};
 use storage::buffer::buffer_pool_manager::DEFAULT_POOL_SIZE;
 use storage::wal::SEGMENT_SIZE;
 
+// glibc's malloc spends a fifth of a busy server's CPU on its arena locks
+// with a thread per connection.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "\
 usage: hamilton-server [--host HOST] [--port PORT] [--pool-size FRAMES]
                        [--log-segment-size BYTES] [FILE]
