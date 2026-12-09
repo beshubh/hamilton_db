@@ -239,7 +239,7 @@ A **sharp** checkpoint writes every dirty page first. A clean shutdown (`Storage
 
 A retired segment is deleted, unless the file system recycles (`Fs::recycles`, which the server turns on by default). Then the segment may be renamed to a spare, and a later segment is written over it, because overwriting a file's blocks costs a sync far less than appending new ones. The stale records in a spare are never read: each is sealed with its own LSN, and every one of them is below the new segment's.
 
-A spare is kept only while there are at most `max_spares`, and the live and spare segments together stay within a target between `min_size` and `max_size`. The target follows how large the live log was at recent checkpoints. The formula is in `Log::keeps` ([`log.rs`](../../crates/storage/src/wal/log.rs)). A checkpoint keeps the log back to about the previous one's start, so checkpoints at half of `max_size` keep the live log under it with room left for spares; at `max_size` itself the live log alone fills it and no spare fits.
+A spare is kept only while there are at most `max_spares`, and the spares hold at most a target between `min_size` and `max_size`, which follows how large the live log was at recent checkpoints. The formula is in `Log::keeps` ([`log.rs`](../../crates/storage/src/wal/log.rs)). Spares come on top of the live log, which checkpoints at half of `max_size` keep under it: a checkpoint keeps the log back to about the previous one's start, so the live log reaches up to twice the growth that triggers one. Counting spares against `max_size` as well left none to write over, and commits stayed as slow as without recycling.
 
 ## Restart: analysis, redo, undo
 

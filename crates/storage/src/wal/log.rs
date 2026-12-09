@@ -200,7 +200,7 @@ impl Log {
         let mut spares = log.spares.lock();
         log.estimate
             .store(log.bytes(live + spares.len()), Ordering::Relaxed);
-        while !log.keeps(live, spares.len()) {
+        while !log.keeps(spares.len()) {
             log.fs
                 .remove(&spares.pop().expect("keeps allows zero spares"))?;
         }
@@ -472,13 +472,11 @@ impl Log {
         };
         self.estimate.store(estimate, Ordering::Relaxed);
         loop {
-            let (oldest, live) = match &self.segments.read()[..] {
-                segments @ [oldest, next, ..] if next.base <= lsn => {
-                    (oldest.seq, segments.len() - 1)
-                }
+            let oldest = match &self.segments.read()[..] {
+                [oldest, next, ..] if next.base <= lsn => oldest.seq,
                 _ => return Ok(()),
             };
-            self.retire(&segment_path(&self.path, oldest), live)?;
+            self.retire(&segment_path(&self.path, oldest))?;
             let mut segments = self.segments.write();
             if segments.first().is_some_and(|s| s.seq == oldest) {
                 segments.remove(0);
@@ -486,11 +484,10 @@ impl Log {
         }
     }
 
-    /// Takes the segment file at `path` out of the log, which keeps `live`
-    /// segments without it, durably.
-    fn retire(&self, path: &Path, live: usize) -> Result<()> {
+    /// Takes the segment file at `path` out of the log, durably.
+    fn retire(&self, path: &Path) -> Result<()> {
         let spares = self.spares.lock().len();
-        if self.fs.recycles() && self.keeps(live, spares + 1) {
+        if self.fs.recycles() && self.keeps(spares + 1) {
             let n = self.next_spare.fetch_add(1, Ordering::Relaxed);
             let spare = spare_path(&self.path, n);
             self.fs.rename(path, &spare)?;
@@ -501,14 +498,14 @@ impl Log {
         Ok(())
     }
 
-    /// Whether the log may keep `spares` spares beside `live` segments: at
-    /// most `max_spares`, and all the files, each counted as a segment, add
-    /// up to at most `clamp(estimate, min_size, max_size)`. At each
-    /// checkpoint `estimate` moves toward the live segments' size, all the
-    /// way if that is larger, else a tenth of the way, as Postgres's
-    /// checkpoint distance estimate does. Open starts it at the size of the
-    /// files it finds.
-    fn keeps(&self, live: usize, spares: usize) -> bool {
+    /// Whether the log may keep `spares` spares: at most `max_spares`, and
+    /// at most `clamp(estimate, min_size, max_size)` bytes, each counted as a
+    /// segment. They come on top of the live log, which `max_size` bounds by
+    /// its checkpoints. At each checkpoint `estimate` moves toward the live
+    /// segments' size, all the way if that is larger, else a tenth of the
+    /// way, as Postgres's checkpoint distance estimate does. Open starts it
+    /// at the size of the files it finds.
+    fn keeps(&self, spares: usize) -> bool {
         let WalOptions {
             min_size,
             max_size,
@@ -519,7 +516,7 @@ impl Log {
             .estimate
             .load(Ordering::Relaxed)
             .clamp(min_size, max_size);
-        spares == 0 || (spares <= max_spares && self.bytes(live + spares) <= target)
+        spares <= max_spares && self.bytes(spares) <= target
     }
 
     /// The size of `files` segments.

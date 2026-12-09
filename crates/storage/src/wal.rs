@@ -39,22 +39,23 @@ pub const SEGMENT_SIZE: u64 = 64 << 20;
 /// `WalOptions`' defaults for the rest.
 pub const MIN_WAL_SIZE: u64 = 250 << 20;
 pub const MAX_WAL_SIZE: u64 = 1 << 30;
-pub const MAX_SPARES: usize = 16;
+pub const MAX_SPARES: usize = 32;
 
 /// How large the log's files grow, and how many retired segments it keeps
-/// to write over (see `Log::keeps`). Sizes count the live and spare
-/// segments together, a segment as `segment_size` bytes.
+/// to write over (see `Log::keeps`). A segment counts as `segment_size`
+/// bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WalOptions {
     /// A batch starts a new segment once the last holds this many bytes.
     pub segment_size: u64,
-    /// Retired segments are kept as spares while the log stays at most this
-    /// large, however little it needed lately.
+    /// Spares are kept up to this many bytes, however little the log needed
+    /// lately.
     pub min_size: u64,
-    /// A checkpoint is taken once the log grows by this much, and spares
-    /// never make the log larger. Each checkpoint writes every dirty page,
-    /// and the first change to each page after it logs a full page image,
-    /// so taking them often floods the disk and the log under random writes.
+    /// The live log stays under this: a checkpoint is taken once it grows by
+    /// half of it. Spares hold at most this much more. Each checkpoint
+    /// writes every dirty page, and the first change to each page after it
+    /// logs a full page image, so taking them often floods the disk and the
+    /// log under random writes.
     pub max_size: u64,
     /// Most spares kept; 0 keeps none.
     pub max_spares: usize,

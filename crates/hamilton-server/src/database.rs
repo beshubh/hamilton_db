@@ -34,11 +34,11 @@ pub struct Options {
     pub io_uring: bool,
     /// Writes new log segments over old ones instead of removing those.
     pub recycle_log: bool,
-    /// Retired log segments are kept to be written over while the log,
-    /// live and spare segments together, stays at most this large.
+    /// Retired log segments are kept to be written over up to this many
+    /// bytes, however little the log needed lately.
     pub wal_min_size: u64,
-    /// A checkpoint is taken when the log grows by this much, and spare
-    /// segments never make it larger.
+    /// The live log stays under this: a checkpoint is taken when it grows by
+    /// half of it. Spare segments hold at most this much more.
     pub wal_max_size: u64,
     /// Most retired segments kept to be written over.
     pub wal_max_spares: usize,

@@ -34,7 +34,7 @@ fn assert_defaults(config: &Config) {
     assert_eq!(o.log_segment_size, 64 * MIB);
     assert_eq!(o.wal_min_size, 250 * MIB);
     assert_eq!(o.wal_max_size, GIB);
-    assert_eq!(o.wal_max_spares, 16);
+    assert_eq!(o.wal_max_spares, 32);
     assert!(o.recycle_log);
     assert!(!o.direct_io);
     assert!(!o.flusher);

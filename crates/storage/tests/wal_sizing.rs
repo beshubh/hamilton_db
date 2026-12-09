@@ -96,19 +96,19 @@ fn spares_never_exceed_max_spares() {
 }
 
 #[test]
-fn spares_never_make_the_log_larger_than_max_size() {
+fn spares_never_hold_more_than_max_size() {
     let dir = TempDir::new().unwrap();
     let log = open_log(&dir, sizes(2 * SEGMENT, 5 * SEGMENT, 16));
     for _ in 0..3 {
         grow_to(&dir, &log, 12);
         checkpoint(&log);
-        // The live segment and four spares make five segments, `max_size`.
-        assert_eq!(files(dir.path(), "t.log"), (1, 4));
+        // Five spares are `max_size`, beside the live segment.
+        assert_eq!(files(dir.path(), "t.log"), (1, 5));
     }
     drop(log);
 
     open_log(&dir, sizes(2 * SEGMENT, 3 * SEGMENT, 16));
-    assert_eq!(files(dir.path(), "t.log"), (1, 2), "reopened smaller");
+    assert_eq!(files(dir.path(), "t.log"), (1, 3), "reopened smaller");
 }
 
 /// Grows the log to twelve segments, then runs `quiet` checkpoints that each
@@ -128,8 +128,8 @@ fn burst_then_quiet(min_size: u64, quiet: usize) -> (usize, usize) {
 
 #[test]
 fn spares_shrink_toward_what_the_log_needs_but_not_below_min_size() {
-    assert_eq!(burst_then_quiet(SEGMENT, 40), (1, 1));
-    assert_eq!(burst_then_quiet(6 * SEGMENT, 40), (1, 5));
+    assert_eq!(burst_then_quiet(SEGMENT, 40), (1, 2));
+    assert_eq!(burst_then_quiet(6 * SEGMENT, 40), (1, 6));
 }
 
 #[test]

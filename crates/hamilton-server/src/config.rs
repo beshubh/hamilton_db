@@ -31,14 +31,15 @@ over the Postgres wire protocol until Ctrl-C or SIGTERM.
                              at least 64)
   --log-segment-size SIZE    log growth that starts a new log segment
                              (default 64MiB, at least 64KiB)
-  --wal-min-size SIZE        retired segments are kept to be written over while
-                             the log, live and spare segments together, stays
-                             this small (default 250MiB, at least a segment)
-  --wal-max-size SIZE        the log, spares included, stays under this: a
-                             checkpoint is taken at half of it (default 1GiB,
-                             at least --wal-min-size)
+  --wal-min-size SIZE        retired segments are kept to be written over up
+                             to this much, however little the log needed
+                             lately (default 250MiB, at least a segment)
+  --wal-max-size SIZE        the live log stays under this: a checkpoint is
+                             taken at half of it; spares hold at most this
+                             much more (default 1GiB, at least
+                             --wal-min-size)
   --wal-max-spares N         most retired segments kept to be written over
-                             (default 16; 0 keeps none)
+                             (default 32; 0 keeps none)
   --direct-io                read and write the database file around the OS
                              page cache
   --flusher                  write back pages about to be evicted on a
