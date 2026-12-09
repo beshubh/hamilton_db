@@ -7,6 +7,12 @@
 //! ends. No record spans two segments, and none is at `INVALID_LSN`.
 //! Flushes cut at record boundaries, so the record at `lsn` is durable
 //! exactly when `lsn < durable_end()`.
+//!
+//! On an `Fs` that recycles, a segment that is done with is renamed to
+//! `<path>.spare.<n>` and later written over as a new segment. What it still
+//! holds is never read as records: each is sealed with its own LSN, and all
+//! of those are below the new segment's. A fresh log starts the LSNs again,
+//! so it first removes any spares.
 
 use std::ffi::OsString;
 use std::io;
@@ -14,9 +20,10 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread::{self, Thread};
 
 use common::{FIRST_TXN_ID, Lsn, TxnId};
-use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use crate::disk::fs::{Fs, FsFile};
 use crate::error::{Result, StorageError};
@@ -45,10 +52,14 @@ const BUFFER_SIZE: usize = 1 << 20;
 /// How much a scan reads from a segment at a time.
 const SCAN_CHUNK: usize = 64 << 10;
 
+/// Most segments kept to be written over: two checkpoints' worth.
+const MAX_SPARES: usize = 32;
+
 /// The log. `flush_to` is group commit without a thread: the first caller
 /// whose record is not durable writes and syncs the whole tail for everyone.
-/// The others wait on `synced` rather than queue on `io`: queued, they would
-/// learn one at a time that the sync covered them, behind later syncs.
+/// The others park in `waiting` rather than queue on `io`: queued, they would
+/// learn one at a time that the sync covered them, behind later syncs. A sync
+/// wakes only those it covered, and one of the rest to write the next batch.
 /// Lock order is `io`, then `tail`, then `segments`; `append` never holds
 /// `tail` while it waits for `io`.
 pub struct Log {
@@ -60,9 +71,8 @@ pub struct Log {
     tail: Mutex<Tail>,
     /// Held by the caller writing a batch.
     io: Mutex<Io>,
-    /// Signalled, under `waiting`, whenever `io` is released.
-    synced: Condvar,
-    waiting: Mutex<()>,
+    /// Callers parked until the record at their LSN is durable.
+    waiting: Mutex<Vec<(Lsn, Thread)>>,
     /// Every segment, oldest first. Only a caller holding `io` adds one, and
     /// the last, which batches go to, is never removed.
     segments: RwLock<Vec<Segment>>,
@@ -71,6 +81,10 @@ pub struct Log {
     /// later record can be made durable after it.
     failed: AtomicBool,
     num_syncs: AtomicUsize,
+    /// Segments no longer part of the log, to be written over.
+    spares: Mutex<Vec<PathBuf>>,
+    /// Numbers the spares' names.
+    next_spare: AtomicU64,
 }
 
 struct Tail {
@@ -131,9 +145,16 @@ impl Log {
             }
             segments.push(Segment { seq, base, file });
         }
-        if segments.is_empty() {
-            segments.push(create_segment(&*fs, &path, 1, FIRST_LSN)?);
+        let mut spares = spare_files(&*fs, &path)?;
+        if segments.is_empty() || !fs.recycles() {
+            for (_, spare) in spares.drain(..) {
+                fs.remove(&spare)?;
+            }
         }
+        if segments.is_empty() {
+            segments.push(create_segment(&*fs, &path, 1, FIRST_LSN, None)?);
+        }
+        let next_spare = spares.iter().map(|&(n, _)| n + 1).max().unwrap_or(0);
 
         let last = segments.last().expect("the log has a segment").clone();
         let file_end = last.file_end()?;
@@ -160,12 +181,13 @@ impl Log {
                 batch: Vec::with_capacity(BUFFER_SIZE),
                 segment: last,
             }),
-            synced: Condvar::new(),
-            waiting: Mutex::new(()),
+            waiting: Mutex::new(Vec::new()),
             segments: RwLock::new(segments),
             durable_end: AtomicU64::new(end),
             failed: AtomicBool::new(false),
             num_syncs: AtomicUsize::new(0),
+            spares: Mutex::new(spares.into_iter().map(|(_, spare)| spare).collect()),
+            next_spare: AtomicU64::new(next_spare),
         })
     }
 
@@ -219,7 +241,10 @@ impl Log {
             let Some(io) = self.io.try_lock() else {
                 let mut waiting = self.waiting.lock();
                 if self.io.is_locked() {
-                    self.synced.wait(&mut waiting);
+                    waiting.push((lsn, thread::current()));
+                    drop(waiting);
+                    // A wake-up for no reason only goes round the loop.
+                    thread::park();
                 }
                 continue;
             };
@@ -230,10 +255,23 @@ impl Log {
     }
 
     /// Call after releasing `io`. Taking `waiting` orders this after any
-    /// waiter's `is_locked`, so none misses it.
+    /// waiter's `is_locked`, so none misses it. Whoever is left parked is
+    /// woken by the writer of a later batch: the one woken here to write it,
+    /// or whoever got `io` first.
     fn wake_waiters(&self) {
-        let _waiting = self.waiting.lock();
-        self.synced.notify_all();
+        let mut waiting = self.waiting.lock();
+        let durable_end = self.durable_end();
+        let failed = self.failed.load(Ordering::Acquire);
+        let covered: Vec<_> = waiting
+            .extract_if(.., |&mut (lsn, _)| failed || lsn < durable_end)
+            .collect();
+        let next = waiting.pop();
+        drop(waiting);
+        // The next writer first, so the disk is not left idle while the rest
+        // are woken.
+        next.iter()
+            .chain(&covered)
+            .for_each(|(_, thread)| thread.unpark());
     }
 
     fn flush_locked(&self, mut io: MutexGuard<'_, Io>, lsn: Lsn) -> Result<()> {
@@ -269,7 +307,16 @@ impl Log {
     /// is durable by now, so a segment is never left behind with a torn end.
     fn write_batch(&self, io: &mut Io, start: Lsn) -> Result<()> {
         if start - io.segment.base >= self.segment_size {
-            let segment = create_segment(&*self.fs, &self.path, io.segment.seq + 1, start)?;
+            // Only the last segment may hold anything past its records, as
+            // one written over a spare does.
+            let end = offset_of(io.segment.base, start);
+            if self.fs.recycles() && io.segment.file.size()? > end {
+                io.segment.file.set_size(end)?;
+                io.segment.file.sync()?;
+            }
+            let spare = self.spares.lock().pop();
+            let seq = io.segment.seq + 1;
+            let segment = create_segment(&*self.fs, &self.path, seq, start, spare)?;
             self.segments.write().push(segment.clone());
             io.segment = segment;
         }
@@ -403,12 +450,25 @@ impl Log {
                 [oldest, next, ..] if next.base <= lsn => oldest.seq,
                 _ => return Ok(()),
             };
-            self.fs.remove(&segment_path(&self.path, oldest))?;
+            self.retire(&segment_path(&self.path, oldest))?;
             let mut segments = self.segments.write();
             if segments.first().is_some_and(|s| s.seq == oldest) {
                 segments.remove(0);
             }
         }
+    }
+
+    /// Takes the segment file at `path` out of the log, durably.
+    fn retire(&self, path: &Path) -> Result<()> {
+        if self.fs.recycles() && self.spares.lock().len() < MAX_SPARES {
+            let n = self.next_spare.fetch_add(1, Ordering::Relaxed);
+            let spare = spare_path(&self.path, n);
+            self.fs.rename(path, &spare)?;
+            self.spares.lock().push(spare);
+        } else {
+            self.fs.remove(path)?;
+        }
+        Ok(())
     }
 
     /// LSN of the oldest record the log can hold.
@@ -567,11 +627,45 @@ fn segment_numbers(fs: &dyn Fs, path: &Path) -> Result<Vec<u64>> {
     Ok(numbers)
 }
 
-/// Creates segment `seq`, whose first record will be at `base`. The file
-/// appears whole with its header, or not at all.
-fn create_segment(fs: &dyn Fs, path: &Path, seq: u64, base: Lsn) -> Result<Segment> {
+fn spare_path(path: &Path, n: u64) -> PathBuf {
+    let mut name = OsString::from(path.as_os_str());
+    name.push(format!(".spare.{n}"));
+    PathBuf::from(name)
+}
+
+/// The spares of the log at `path`, each with its number.
+fn spare_files(fs: &dyn Fs, path: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!("{name}.spare.");
+    let files = fs.list(path.parent().unwrap_or(Path::new("")))?;
+    Ok(files
+        .iter()
+        .filter_map(|file| file.to_str()?.strip_prefix(&prefix)?.parse().ok())
+        .map(|n| (n, spare_path(path, n)))
+        .collect())
+}
+
+/// Creates segment `seq`, whose first record will be at `base`, over `spare`
+/// if there is one. The file appears with its header, or not at all.
+fn create_segment(
+    fs: &dyn Fs,
+    path: &Path,
+    seq: u64,
+    base: Lsn,
+    spare: Option<PathBuf>,
+) -> Result<Segment> {
     let path = segment_path(path, seq);
-    fs.replace(&path, &file_header(base))?;
+    match spare {
+        Some(spare) => {
+            let file = fs.open(&spare)?;
+            file.write_at(&file_header(base), 0)?;
+            file.sync()?;
+            fs.rename(&spare, &path)?;
+        }
+        None => fs.replace(&path, &file_header(base))?,
+    }
     let file = Arc::from(fs.open(&path)?);
     Ok(Segment { seq, base, file })
 }

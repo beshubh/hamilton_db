@@ -7,12 +7,14 @@ use common::PageId;
 use parking_lot::{Condvar, Mutex};
 
 use crate::disk::disk_manager::DiskManager;
+#[cfg(target_os = "linux")]
+use crate::disk::ring::Ring;
 use crate::error::{Result, StorageError};
 use crate::page::{IoPage, PageData};
 
 /// A unit of work for the background worker. Each request carries the sending
 /// half of a one-shot channel that the worker uses to report the result.
-enum DiskRequest {
+pub(crate) enum DiskRequest {
     Read {
         page_id: PageId,
         done: Sender<Result<PageData>>,
@@ -26,6 +28,16 @@ enum DiskRequest {
         page_id: PageId,
         done: Sender<Result<()>>,
     },
+}
+
+impl DiskRequest {
+    pub(crate) fn page_id(&self) -> PageId {
+        match self {
+            Self::Read { page_id, .. }
+            | Self::Write { page_id, .. }
+            | Self::Delete { page_id, .. } => *page_id,
+        }
+    }
 }
 
 /// Handle to the result of a scheduled request.
@@ -62,9 +74,14 @@ pub const DEFAULT_NUM_WORKERS: usize = 16;
 /// ones, so that a thread waiting for a read is seldom held up by writes
 /// nobody waits for urgently. While one is queued its page may have no other
 /// request but a write of the same bytes.
+///
+/// Over a file opened for io_uring (`IoUringFs`), one ring thread takes the
+/// place of the workers and keeps the same order for each page.
 pub struct DiskScheduler {
     queues: Vec<Arc<Queue>>,
     workers: Vec<JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    ring: Option<Ring>,
 }
 
 #[derive(Default)]
@@ -78,8 +95,9 @@ struct Queue {
 /// for it.
 const URGENT_FIRST: usize = 4;
 
+/// The requests of one queue, in the order they should run.
 #[derive(Default)]
-struct Pending {
+pub(crate) struct Pending {
     urgent: VecDeque<DiskRequest>,
     background: VecDeque<DiskRequest>,
     /// Urgent requests run since a background write was queued or run.
@@ -87,14 +105,44 @@ struct Pending {
     closed: bool,
 }
 
+impl Pending {
+    pub(crate) fn push(&mut self, request: DiskRequest, background: bool) {
+        if background {
+            self.background.push_back(request);
+        } else {
+            self.urgent.push_back(request);
+        }
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<DiskRequest> {
+        let background_due = self.overtaken >= URGENT_FIRST || self.urgent.is_empty();
+        if background_due && let Some(request) = self.background.pop_front() {
+            self.overtaken = 0;
+            return Some(request);
+        }
+        let request = self.urgent.pop_front()?;
+        if !self.background.is_empty() {
+            self.overtaken += 1;
+        }
+        Some(request)
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.closed = true;
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.urgent.is_empty() && self.background.is_empty()
+    }
+}
+
 impl Queue {
     fn push(&self, request: DiskRequest, background: bool) {
-        let mut pending = self.pending.lock();
-        if background {
-            pending.background.push_back(request);
-        } else {
-            pending.urgent.push_back(request);
-        }
+        self.pending.lock().push(request, background);
         self.ready.notify_one();
     }
 
@@ -102,18 +150,10 @@ impl Queue {
     fn pop(&self) -> Option<DiskRequest> {
         let mut pending = self.pending.lock();
         loop {
-            let background_due = pending.overtaken >= URGENT_FIRST || pending.urgent.is_empty();
-            if background_due && let Some(request) = pending.background.pop_front() {
-                pending.overtaken = 0;
+            if let Some(request) = pending.pop() {
                 return Some(request);
             }
-            if let Some(request) = pending.urgent.pop_front() {
-                if !pending.background.is_empty() {
-                    pending.overtaken += 1;
-                }
-                return Some(request);
-            }
-            if pending.closed {
+            if pending.is_closed() {
                 return None;
             }
             self.ready.wait(&mut pending);
@@ -121,14 +161,35 @@ impl Queue {
     }
 
     fn close(&self) {
-        self.pending.lock().closed = true;
+        self.pending.lock().close();
         self.ready.notify_one();
     }
 }
 
 impl DiskScheduler {
     pub fn new(disk_manager: Arc<DiskManager>) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = disk_manager.ring_fd() {
+            match Ring::start(Arc::clone(&disk_manager), fd) {
+                Ok(ring) => {
+                    return Self {
+                        queues: Vec::new(),
+                        workers: Vec::new(),
+                        ring: Some(ring),
+                    };
+                }
+                Err(e) => eprintln!("hamilton: no io_uring, using disk worker threads: {e}"),
+            }
+        }
         Self::with_workers(disk_manager, DEFAULT_NUM_WORKERS)
+    }
+
+    /// Whether this runs on an io_uring.
+    pub(crate) fn has_ring(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.ring.is_some();
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 
     /// # Panics
@@ -152,7 +213,12 @@ impl DiskScheduler {
                 (queue, worker)
             })
             .unzip();
-        Self { queues, workers }
+        Self {
+            queues,
+            workers,
+            #[cfg(target_os = "linux")]
+            ring: None,
+        }
     }
 
     /// Queues a read of `page_id`. The future yields the page contents.
@@ -192,6 +258,11 @@ impl DiskScheduler {
         make: impl FnOnce(Sender<Result<T>>) -> DiskRequest,
     ) -> DiskFuture<T> {
         let (done, rx) = mpsc::channel();
+        #[cfg(target_os = "linux")]
+        if let Some(ring) = &self.ring {
+            ring.push(make(done), background);
+            return DiskFuture { rx };
+        }
         let queue = page_id.rem_euclid(self.queues.len() as PageId) as usize;
         // If the worker has died, `done` is dropped with the request and
         // `wait` reports the error.

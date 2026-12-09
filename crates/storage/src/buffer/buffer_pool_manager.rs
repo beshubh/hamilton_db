@@ -2,11 +2,12 @@ use crate::{
     buffer::{
         arc_replacer::{AccessType, ArcReplacer},
         flusher::{COLD_WINDOW, FlushSignal, IN_FLIGHT},
+        lock_spinning,
     },
     disk::{disk_manager::DiskManager, disk_scheduler::DiskScheduler},
     error::{Result, StorageError},
     page::{
-        PageBuf, TEMP_PAGE_BASE,
+        IoPage, PageBuf, PageData, TEMP_PAGE_BASE,
         page_guard::{PendingFlush, ReadPageGuard, TempPageGuard, WritePageGuard, flush_page},
         page_header::{set_page_lsn, verify_checksum},
     },
@@ -21,6 +22,7 @@ use common::hash::IntKeys;
 use common::{FrameId, INVALID_LSN, INVALID_PAGE_ID, Lsn, PageId};
 use parking_lot::{ArcRwLockReadGuard, ArcRwLockWriteGuard, Mutex, MutexGuard, RawRwLock, RwLock};
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     sync::{
         Arc,
@@ -91,6 +93,16 @@ impl FrameHeader {
     /// Increments the pin count and returns the new value.
     pub fn pin(&self) -> usize {
         self.pin_count.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Drops a pin unless it is the last one, which only `unpin` under the
+    /// buffer pool latch may drop. Returns whether it did.
+    pub(crate) fn unpin_unless_last(&self) -> bool {
+        self.pin_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                (c > 1).then(|| c - 1)
+            })
+            .is_ok()
     }
 
     /// Decrements the pin count and returns the new value, or `None` if the
@@ -660,7 +672,7 @@ impl BufferPoolManager {
             return Err(StorageError::InvalidPageId(page_id));
         }
         loop {
-            let mut state = self.latch.lock();
+            let mut state = lock_spinning(&self.latch);
 
             if let Some(&frame_id) = state.page_table.get(&page_id) {
                 let frame = self.frame(frame_id);
@@ -746,6 +758,29 @@ impl BufferPoolManager {
         written
     }
 
+    /// Reads the page from disk into `data`, which is left as it was unless
+    /// the read succeeds.
+    fn read_into(&self, page_id: PageId, data: &mut PageBuf) -> Result<()> {
+        // With a ring, the calling thread reads: no write or delete of the
+        // page can be running, as each needs it in a frame or gone for good,
+        // and handing the read to another thread costs two thread switches.
+        if self.disk_scheduler.has_ring() {
+            thread_local! {
+                static BOUNCE: RefCell<PageData> = RefCell::new(IoPage::zeroed());
+            }
+            return BOUNCE.with_borrow_mut(|bounce| {
+                self.disk_manager.read_page(page_id, bounce)?;
+                verify_checksum(page_id, bounce)?;
+                data.0 = bounce.0;
+                Ok(())
+            });
+        }
+        let bytes = self.disk_scheduler.read_page(page_id).wait()?;
+        verify_checksum(page_id, &bytes)?;
+        data.0 = bytes.0;
+        Ok(())
+    }
+
     /// Puts `page_id` in a clean, unpinned frame and reads it from disk.
     ///
     /// The page goes into the page table before the read, with the frame's
@@ -777,14 +812,8 @@ impl BufferPoolManager {
             drop(data);
             return Ok(frame);
         }
-        let read = self
-            .disk_scheduler
-            .read_page(page_id)
-            .wait()
-            .and_then(|bytes| verify_checksum(page_id, &bytes).map(|()| bytes));
-        let err = match read {
-            Ok(bytes) => {
-                data.0 = bytes.0;
+        let err = match self.read_into(page_id, &mut data) {
+            Ok(()) => {
                 drop(data);
                 return Ok(frame);
             }

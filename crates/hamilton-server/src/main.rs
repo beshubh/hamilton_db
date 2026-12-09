@@ -14,7 +14,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "\
 usage: hamilton-server [--host HOST] [--port PORT] [--pool-size FRAMES]
                        [--log-segment-size BYTES] [--direct-io] [--flusher]
-                       [FILE]
+                       [--io-uring] [--recycle-log] [FILE]
 
 Serves the database in FILE (default hamilton.db, created if missing) over
 the Postgres wire protocol until Ctrl-C or SIGTERM.
@@ -30,6 +30,9 @@ the Postgres wire protocol until Ctrl-C or SIGTERM.
                              page cache
   --flusher                  write back pages about to be evicted on a
                              background thread
+  --io-uring                 write database pages through an io_uring (Linux)
+  --recycle-log              write new log segments over old ones, which makes
+                             commits cheaper once the first have been replaced
 
 Set HAMILTON_LOG to error, warn, info, debug or trace to log to stderr; at
 info and above the buffer pool's I/O is logged every 10 seconds.";
@@ -108,6 +111,8 @@ fn parse_args() -> anyhow::Result<Args> {
             }
             "--direct-io" => args.options.direct_io = true,
             "--flusher" => args.options.flusher = true,
+            "--io-uring" => args.options.io_uring = true,
+            "--recycle-log" => args.options.recycle_log = true,
             flag if flag.starts_with('-') => bail!("unknown option {flag}\n\n{USAGE}"),
             _ if file.is_some() => bail!("more than one database file given\n\n{USAGE}"),
             _ => file = Some(arg),

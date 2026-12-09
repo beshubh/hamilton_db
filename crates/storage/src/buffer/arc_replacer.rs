@@ -5,6 +5,8 @@ use common::{FrameId, PageId};
 use hashlink::LinkedHashSet;
 use parking_lot::Mutex;
 
+use crate::buffer::lock_spinning;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AccessType {
     #[default]
@@ -249,7 +251,7 @@ impl ArcReplacer {
     /// [`set_evictable`](Self::set_evictable) to `false`, under one lock, as
     /// pinning a page does.
     pub fn record_pin(&self, frame_id: FrameId, page_id: PageId, _access_type: AccessType) {
-        let mut state = self.state.lock();
+        let mut state = lock_spinning(&self.state);
         state.record_access(frame_id, page_id);
         state.set_evictable(frame_id, false);
     }
@@ -257,7 +259,7 @@ impl ArcReplacer {
     /// Marks a frame evictable or not, adjusting the replacer size. Unknown
     /// frames are ignored.
     pub fn set_evictable(&self, frame_id: FrameId, set_evictable: bool) {
-        self.state.lock().set_evictable(frame_id, set_evictable);
+        lock_spinning(&self.state).set_evictable(frame_id, set_evictable);
     }
 
     /// Removes an evictable frame from the replacer without moving it to a

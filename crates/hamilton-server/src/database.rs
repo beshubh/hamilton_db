@@ -14,7 +14,7 @@ use parser::Statement;
 use planner::{Described, EngineError, ExecutionEngine, Output, TransactionStatus};
 use storage::Storage;
 use storage::buffer::buffer_pool_manager::{BufferPoolManager, DEFAULT_POOL_SIZE};
-use storage::disk::fs::{DirectOsFs, Fs, OsFs};
+use storage::disk::fs::{DirectOsFs, Fs, IoUringFs, OsFs, RecyclingFs};
 use storage::wal::{CHECKPOINT_INTERVAL, SEGMENT_SIZE};
 
 /// How `Database::open_with` opens a database.
@@ -28,6 +28,10 @@ pub struct Options {
     pub direct_io: bool,
     /// Runs the background page flusher.
     pub flusher: bool,
+    /// Writes the db file's pages through an io_uring (Linux).
+    pub io_uring: bool,
+    /// Writes new log segments over old ones instead of removing those.
+    pub recycle_log: bool,
 }
 
 impl Default for Options {
@@ -37,6 +41,8 @@ impl Default for Options {
             log_segment_size: SEGMENT_SIZE,
             direct_io: false,
             flusher: false,
+            io_uring: false,
+            recycle_log: false,
         }
     }
 }
@@ -62,10 +68,19 @@ impl Database {
     /// `open` as `options` say.
     pub fn open_with(path: impl AsRef<Path>, options: &Options) -> Result<Self> {
         let started = Instant::now();
-        let fs: Arc<dyn Fs> = if options.direct_io {
+        let fs: Arc<dyn Fs> = if options.io_uring {
+            Arc::new(IoUringFs {
+                direct: options.direct_io,
+            })
+        } else if options.direct_io {
             Arc::new(DirectOsFs)
         } else {
             Arc::new(OsFs)
+        };
+        let fs = if options.recycle_log {
+            Arc::new(RecyclingFs(fs))
+        } else {
+            fs
         };
         let mut storage = storage::open_with(
             fs,

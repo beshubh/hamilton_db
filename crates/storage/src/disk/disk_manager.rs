@@ -18,6 +18,13 @@ const META_MAGIC: u64 = u64::from_le_bytes(*b"HAMDBMET");
 /// Tid.
 const META_VERSION: u32 = 4;
 
+/// A write of a page that has its slot but is not finished.
+pub(crate) struct PageWrite {
+    pub(crate) page_id: PageId,
+    pub(crate) offset: u64,
+    first_write: bool,
+}
+
 /// Handles allocating and freeing pages in the database file, and reading and
 /// writing them.
 ///
@@ -180,19 +187,44 @@ impl DiskManager {
     /// Writes `page_data` to the page's slot in the db file, giving the page
     /// a slot first if it does not have one yet.
     pub fn write_page(&self, page_id: PageId, page_data: &IoPage) -> Result<()> {
+        let write = self.begin_write(page_id)?;
+        let written = self.db_io.write_at(&page_data.0, write.offset);
+        self.finish_write(write, written.is_ok());
+        Ok(written?)
+    }
+
+    /// Gives the page a slot if it does not have one. The caller writes it
+    /// there, then calls `finish_write`.
+    pub(crate) fn begin_write(&self, page_id: PageId) -> Result<PageWrite> {
         check_page_id(page_id)?;
         let (offset, first_write) = self.state.lock().slot_for_write(page_id, &*self.db_io)?;
-
         #[cfg(test)]
         self.run_before_io(page_id);
-        let written = self.db_io.write_at(&page_data.0, offset);
-        if first_write {
+        Ok(PageWrite {
+            page_id,
+            offset,
+            first_write,
+        })
+    }
+
+    pub(crate) fn finish_write(&self, write: PageWrite, written: bool) {
+        if write.first_write {
             let mut state = self.state.lock();
-            state.finish_first_write(page_id, offset, written.is_ok());
+            state.finish_first_write(write.page_id, write.offset, written);
         }
-        written?;
-        self.num_writes.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        if written {
+            self.num_writes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Writes the whole page of a `write` whose first attempt fell short.
+    pub(crate) fn rewrite(&self, write: &PageWrite, page_data: &IoPage) -> Result<()> {
+        Ok(self.db_io.write_at(&page_data.0, write.offset)?)
+    }
+
+    /// The db file's descriptor, if its pages may go through an io_uring.
+    pub(crate) fn ring_fd(&self) -> Option<i32> {
+        self.db_io.ring_fd()
     }
 
     /// Reads the page into `page_data`. A page that has never been written

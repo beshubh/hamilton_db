@@ -10,6 +10,7 @@ use crate::{
         buffer_pool_manager::{
             BpmLatch, BufferPoolManagerState, FrameHeader, FrameReadLatch, FrameWriteLatch,
         },
+        lock_spinning,
     },
     disk::disk_scheduler::{DiskFuture, DiskScheduler},
     error::Result,
@@ -295,9 +296,10 @@ fn cast_error<T>() -> String {
     )
 }
 
-/// Drops one pin. Done under the buffer pool latch so that "pin count hit 0"
-/// and "mark evictable" happen together: otherwise another thread could pin
-/// the frame in between and we would mark a pinned frame evictable.
+/// Drops one pin. The last is dropped under the buffer pool latch so that
+/// "pin count hit 0" and "mark evictable" happen together: otherwise another
+/// thread could pin the frame in between and we would mark a pinned frame
+/// evictable. Any other changes nothing but the count, and needs no latch.
 ///
 /// Called after the frame latch is released, so this never holds the frame
 /// latch while waiting for the buffer pool latch.
@@ -306,7 +308,10 @@ fn unpin_frame(
     replacer: &ArcReplacer,
     bpm_latch: &Mutex<BufferPoolManagerState>,
 ) {
-    let _bpm = bpm_latch.lock();
+    if frame.unpin_unless_last() {
+        return;
+    }
+    let _bpm = lock_spinning(bpm_latch);
     if frame.unpin() == Some(0) {
         replacer.set_evictable(frame.frame_id(), true);
     }
