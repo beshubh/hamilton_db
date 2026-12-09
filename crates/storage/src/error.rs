@@ -53,6 +53,10 @@ pub enum StorageError {
     #[error("corrupt log: {0}")]
     CorruptLog(String),
 
+    /// `WalOptions` whose sizes contradict each other.
+    #[error("invalid WAL options: {0}")]
+    InvalidWalOptions(String),
+
     /// An earlier write or sync of the log failed, so nothing more can be
     /// made durable.
     #[error("the log failed earlier and accepts no more records")]

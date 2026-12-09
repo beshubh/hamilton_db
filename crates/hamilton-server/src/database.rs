@@ -15,7 +15,9 @@ use planner::{Described, EngineError, ExecutionEngine, Output, TransactionStatus
 use storage::Storage;
 use storage::buffer::buffer_pool_manager::{BufferPoolManager, DEFAULT_POOL_SIZE};
 use storage::disk::fs::{DirectOsFs, Fs, IoUringFs, OsFs, RecyclingFs};
-use storage::wal::{CHECKPOINT_INTERVAL, MAX_SPARES, MAX_WAL_SIZE, MIN_WAL_SIZE, SEGMENT_SIZE};
+use storage::wal::{
+    CHECKPOINT_INTERVAL, MAX_SPARES, MAX_WAL_SIZE, MIN_WAL_SIZE, SEGMENT_SIZE, WalOptions,
+};
 
 /// How `Database::open_with` opens a database.
 #[derive(Clone, Debug)]
@@ -32,9 +34,11 @@ pub struct Options {
     pub io_uring: bool,
     /// Writes new log segments over old ones instead of removing those.
     pub recycle_log: bool,
-    /// The log keeps at least this much, in live and spare segments.
+    /// Retired log segments are kept to be written over while the log,
+    /// live and spare segments together, stays at most this large.
     pub wal_min_size: u64,
-    /// A checkpoint is taken when the live log grows to this.
+    /// A checkpoint is taken when the log grows by this much, and spare
+    /// segments never make it larger.
     pub wal_max_size: u64,
     /// Most retired segments kept to be written over.
     pub wal_max_spares: usize,
@@ -91,12 +95,17 @@ impl Database {
         } else {
             fs
         };
-        let mut storage = storage::open_with(
+        let mut storage = storage::wal::open_with_options(
             fs,
             path,
             options.pool_size,
             Some(CHECKPOINT_INTERVAL),
-            options.log_segment_size,
+            WalOptions {
+                segment_size: options.log_segment_size,
+                min_size: options.wal_min_size,
+                max_size: options.wal_max_size,
+                max_spares: options.wal_max_spares,
+            },
         )?;
         if options.flusher {
             storage.start_flusher();
