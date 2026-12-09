@@ -216,7 +216,7 @@ Two orderings make undo safe, and nothing checks them automatically:
 
 ## Checkpoints
 
-A checkpoint limits how much log recovery reads, and lets old log segments be retired. A background thread takes a **fuzzy** checkpoint every 5 minutes, or once the log has grown by `WalOptions::max_size` (1 GiB by default), while transactions keep running ([`checkpoint.rs`](../../crates/storage/src/wal/checkpoint.rs)).
+A checkpoint limits how much log recovery reads, and lets old log segments be retired. A background thread takes a **fuzzy** checkpoint every 5 minutes, or once the log has grown by half of `WalOptions::max_size` (512 MiB of the 1 GiB default), while transactions keep running ([`checkpoint.rs`](../../crates/storage/src/wal/checkpoint.rs)).
 
 The two ARIES tables are not separate structures here:
 
@@ -239,7 +239,7 @@ A **sharp** checkpoint writes every dirty page first. A clean shutdown (`Storage
 
 A retired segment is deleted, unless the file system recycles (`Fs::recycles`, which the server turns on by default). Then the segment may be renamed to a spare, and a later segment is written over it, because overwriting a file's blocks costs a sync far less than appending new ones. The stale records in a spare are never read: each is sealed with its own LSN, and every one of them is below the new segment's.
 
-A spare is kept only while there are at most `max_spares`, and the live and spare segments together stay within a target between `min_size` and `max_size`. The target follows how large the live log was at recent checkpoints. The formula is in `Log::keeps` ([`log.rs`](../../crates/storage/src/wal/log.rs)). Since a checkpoint keeps the log back to about the previous one's start, the live log right after a growth-triggered checkpoint is already near `max_size`, which leaves little room for spares under sustained writes.
+A spare is kept only while there are at most `max_spares`, and the live and spare segments together stay within a target between `min_size` and `max_size`. The target follows how large the live log was at recent checkpoints. The formula is in `Log::keeps` ([`log.rs`](../../crates/storage/src/wal/log.rs)). A checkpoint keeps the log back to about the previous one's start, so checkpoints at half of `max_size` keep the live log under it with room left for spares; at `max_size` itself the live log alone fills it and no spare fits.
 
 ## Restart: analysis, redo, undo
 

@@ -13,7 +13,7 @@ pool_size = 16384         # 4 KiB frames in the buffer pool, at least 64
 
 log_segment_size = "64MiB"  # log growth that starts a new segment, at least 64KiB
 wal_min_size = "250MiB"     # spares are kept while the whole log stays this small; at least log_segment_size
-wal_max_size = "1GiB"       # log growth that has a checkpoint taken; at least wal_min_size
+wal_max_size = "1GiB"       # the log stays under this, and a checkpoint is taken at half of it; at least wal_min_size
 wal_max_spares = 16         # retired segments kept to be written over; 0 keeps none
 recycle_log = true          # write new segments over old ones instead of removing them
 

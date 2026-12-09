@@ -197,29 +197,29 @@ fn grow_log_by(storage: &Storage, page: PageId, start: u64, bytes: u64) {
 }
 
 #[test]
-fn a_checkpoint_is_taken_once_the_log_grows_by_max_size() {
+fn a_checkpoint_is_taken_once_the_log_grows_by_half_of_max_size() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("test.db");
-    // A checkpoint every 16 segments would be one every 4 MiB.
     let wal = WalOptions {
         segment_size: 256 << 10,
         min_size: 256 << 10,
         max_size: 2 << 20,
         max_spares: 16,
     };
+    let growth = wal.max_size / 2;
     let hour = Some(Duration::from_secs(3600));
     let storage = storage::wal::open_with_options(recycling(), &db, 64, hour, wal).unwrap();
     let page = storage.bpm.new_page();
     let opened = meta_file(&db);
     let start = storage.bpm.log().end();
 
-    grow_log_by(&storage, page, start, wal.max_size / 2);
+    grow_log_by(&storage, page, start, growth / 2);
     // The checkpoint thread looks at the log every second.
     std::thread::sleep(Duration::from_millis(2500));
-    assert_eq!(meta_file(&db), opened, "a checkpoint before max_size");
+    assert_eq!(meta_file(&db), opened, "a checkpoint before the growth");
 
     // Past it by a little: the thread reads where the log ends once it runs.
-    grow_log_by(&storage, page, start, wal.max_size + (64 << 10));
+    grow_log_by(&storage, page, start, growth + (64 << 10));
     let waited = Instant::now();
     while meta_file(&db) == opened {
         assert!(waited.elapsed() < Duration::from_secs(5), "no checkpoint");

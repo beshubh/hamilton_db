@@ -42,7 +42,7 @@ SMALL = [
     "--pool-size", "256",
     "--log-segment-size", str(256 << 10),
     "--wal-min-size", str(256 << 10),
-    "--wal-max-size", str(4 << 20),
+    "--wal-max-size", str(8 << 20),
 ]
 SWEPT = re.compile(r"swept (\d+) dead tuples and (\d+) index entries")
 # Serialization failure and lock not available: the block rolls back, and that's all.

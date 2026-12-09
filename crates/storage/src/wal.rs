@@ -72,6 +72,10 @@ impl Default for WalOptions {
 }
 
 impl WalOptions {
+    pub(crate) fn checkpoint_growth(&self) -> u64 {
+        (self.max_size / 2).max(self.segment_size)
+    }
+
     /// The defaults with segments of `segment_size`, each size bound raised
     /// to one segment if it is smaller.
     pub fn with_segment_size(segment_size: u64) -> Self {
@@ -166,7 +170,9 @@ pub fn open_with(
 
 /// `open` on the files of `fs`, with the log sized by `wal`, taking a fuzzy
 /// checkpoint every `checkpoint_interval`, or sooner once the log grows by
-/// `wal.max_size`. With no interval it takes none. Fails with
+/// half of `wal.max_size`: a checkpoint keeps the log back to the one before,
+/// so the live log then stays under `max_size`, with room for spares. With no
+/// interval it takes none. Fails with
 /// `InvalidWalOptions`, before it touches a file, if `wal` is invalid.
 pub fn open_with_options(
     fs: Arc<dyn Fs>,
@@ -184,7 +190,7 @@ pub fn open_with_options(
     let bpm = Arc::new(BufferPoolManager::new(pool_size, disk, log));
     recovery::recover(&bpm)?;
     let checkpointer = checkpoint_interval
-        .map(|interval| Checkpointer::start(Arc::clone(&bpm), interval, wal.max_size));
+        .map(|interval| Checkpointer::start(Arc::clone(&bpm), interval, wal.checkpoint_growth()));
     Ok(Storage {
         bpm,
         checkpointer,
