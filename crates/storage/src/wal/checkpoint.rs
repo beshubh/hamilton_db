@@ -224,11 +224,12 @@ pub(crate) struct Checkpointer {
 impl Checkpointer {
     pub(crate) fn start(bpm: Arc<BufferPoolManager>, interval: Duration, log_growth: u64) -> Self {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let start = (Instant::now(), bpm.log().end());
         let thread = {
             let stop = Arc::clone(&stop);
             thread::Builder::new()
                 .name("checkpoint".into())
-                .spawn(move || run(&bpm, interval, log_growth, &stop))
+                .spawn(move || run(&bpm, interval, log_growth, start, &stop))
                 .expect("failed to start the checkpoint thread")
         };
         Self {
@@ -242,9 +243,9 @@ fn run(
     bpm: &BufferPoolManager,
     interval: Duration,
     log_growth: u64,
+    (mut last_time, mut last_end): (Instant, Lsn),
     stop: &(Mutex<bool>, Condvar),
 ) {
-    let (mut last_time, mut last_end) = (Instant::now(), bpm.log().end());
     loop {
         {
             let mut stopped = stop.0.lock();
