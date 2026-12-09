@@ -15,7 +15,7 @@ use planner::{Described, EngineError, ExecutionEngine, Output, TransactionStatus
 use storage::Storage;
 use storage::buffer::buffer_pool_manager::{BufferPoolManager, DEFAULT_POOL_SIZE};
 use storage::disk::fs::{DirectOsFs, Fs, IoUringFs, OsFs, RecyclingFs};
-use storage::wal::{CHECKPOINT_INTERVAL, SEGMENT_SIZE};
+use storage::wal::{CHECKPOINT_INTERVAL, MAX_SPARES, MAX_WAL_SIZE, MIN_WAL_SIZE, SEGMENT_SIZE};
 
 /// How `Database::open_with` opens a database.
 #[derive(Clone, Debug)]
@@ -32,6 +32,12 @@ pub struct Options {
     pub io_uring: bool,
     /// Writes new log segments over old ones instead of removing those.
     pub recycle_log: bool,
+    /// The log keeps at least this much, in live and spare segments.
+    pub wal_min_size: u64,
+    /// A checkpoint is taken when the live log grows to this.
+    pub wal_max_size: u64,
+    /// Most retired segments kept to be written over.
+    pub wal_max_spares: usize,
 }
 
 impl Default for Options {
@@ -42,7 +48,10 @@ impl Default for Options {
             direct_io: false,
             flusher: false,
             io_uring: false,
-            recycle_log: false,
+            recycle_log: true,
+            wal_min_size: MIN_WAL_SIZE,
+            wal_max_size: MAX_WAL_SIZE,
+            wal_max_spares: MAX_SPARES,
         }
     }
 }

@@ -36,6 +36,11 @@ pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(300);
 /// removing one costs a directory sync.
 pub const SEGMENT_SIZE: u64 = 64 << 20;
 
+/// The log's size bounds and the spare segments it keeps (see `Log`).
+pub const MIN_WAL_SIZE: u64 = 250 << 20;
+pub const MAX_WAL_SIZE: u64 = 1 << 30;
+pub const MAX_SPARES: usize = 16;
+
 /// Segments the log grows by before a checkpoint is taken anyway. Each
 /// checkpoint writes every dirty page, and the first change to each page
 /// after it logs a full page image, so taking them often floods the disk
