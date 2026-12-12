@@ -12,7 +12,7 @@ pub mod txn_log;
 pub(crate) mod undo;
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,6 +47,8 @@ pub const CHECKPOINT_SEGMENTS: u64 = 16;
 pub struct Storage {
     pub bpm: Arc<BufferPoolManager>,
     checkpointer: Option<Checkpointer>,
+    clean: CleanMarker,
+    shutdown_was_clean: bool,
 }
 
 impl Storage {
@@ -56,13 +58,62 @@ impl Storage {
         drop(self.checkpointer.take());
         self.bpm.checkpoint()
     }
+
+    /// `close`, and then the record that this shutdown left no garbage
+    /// behind, which lets the next open skip the startup sweep (see
+    /// `docs/internals/recovery.md`).
+    ///
+    /// Only for a caller that has collected everything garbage collection
+    /// was given, with `TransactionManager::drain_garbage`. The record goes
+    /// in last, so it is there only once every page this run wrote is.
+    pub fn close_drained(self) -> Result<()> {
+        let clean = self.clean.clone();
+        self.close()?;
+        clean.record()
+    }
+
+    /// Whether the last shutdown recorded that it left no garbage, in which
+    /// case this open may skip the startup sweep. False after a crash, and
+    /// false again at the next open, because opening takes the record.
+    pub fn shutdown_was_clean(&self) -> bool {
+        self.shutdown_was_clean
+    }
+}
+
+/// The `app.clean` file beside the database. It is there only while the
+/// last shutdown's promise that it left no garbage for the startup sweep
+/// still holds: the open that reads it removes it.
+#[derive(Clone)]
+struct CleanMarker {
+    fs: Arc<dyn Fs>,
+    path: PathBuf,
+}
+
+impl CleanMarker {
+    /// Whether the last shutdown left the marker, having durably removed it
+    /// first. So a crash from here on leaves no marker, and the open it
+    /// follows sweeps.
+    fn take(&self) -> Result<bool> {
+        if self.fs.read(&self.path)?.is_none() {
+            return Ok(false);
+        }
+        self.fs.remove(&self.path)?;
+        Ok(true)
+    }
+
+    /// Leaves the marker, durably. Its contents say nothing; being there is
+    /// the whole message.
+    fn record(&self) -> Result<()> {
+        Ok(self.fs.replace(&self.path, &[])?)
+    }
 }
 
 /// Opens the database stored at `path`, creating it if there is none, with
 /// `pool_size` frames. Its `.meta` file and its log's segments, from
 /// `.log.00000001` on, sit next to it. Recovers whatever a crash left behind
 /// first: every change the log holds is back in the pages when this
-/// returns. Fails with `DatabaseLocked` if another process has it open.
+/// returns, and `shutdown_was_clean` says whether a crash is what it
+/// followed. Fails with `DatabaseLocked` if another process has it open.
 pub fn open(path: impl AsRef<Path>, pool_size: usize) -> Result<Storage> {
     open_with(
         Arc::new(OsFs),
@@ -89,15 +140,26 @@ pub fn open_with(
     // Opening the log writes to it, so it waits for the disk manager to
     // lock the database.
     let disk = Arc::new(DiskManager::open(Arc::clone(&fs), path)?);
+    let clean = CleanMarker {
+        fs: Arc::clone(&fs),
+        path: path.with_extension("clean"),
+    };
+    // Taken under the database's lock and before anything here writes, so
+    // every crash past this point sweeps.
+    let shutdown_was_clean = clean.take()?;
     let log = Log::open(fs, path.with_extension("log"), segment_size)?;
     let bpm = Arc::new(BufferPoolManager::new(pool_size, disk, log));
     recovery::recover(&bpm)?;
-    let checkpointer = checkpoint_interval
-        .map(|interval| {
-            let log_growth = segment_size.saturating_mul(CHECKPOINT_SEGMENTS);
-            Checkpointer::start(Arc::clone(&bpm), interval, log_growth)
-        });
-    Ok(Storage { bpm, checkpointer })
+    let checkpointer = checkpoint_interval.map(|interval| {
+        let log_growth = segment_size.saturating_mul(CHECKPOINT_SEGMENTS);
+        Checkpointer::start(Arc::clone(&bpm), interval, log_growth)
+    });
+    Ok(Storage {
+        bpm,
+        checkpointer,
+        clean,
+        shutdown_was_clean,
+    })
 }
 
 /// Stops the process on a failure that leaves a change in memory the log

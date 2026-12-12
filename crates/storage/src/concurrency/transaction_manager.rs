@@ -40,7 +40,8 @@ use crate::table::undo_log::UndoLog;
 /// The queue is in memory, so a crash loses it, and some garbage never
 /// joins it, such as the catalog rows an undo leaves deleted. `sweep_heap`
 /// and `sweep_index` find garbage by scanning instead, and collect it as a
-/// pass does.
+/// pass does. A shutdown that calls `drain_garbage` leaves the queue with
+/// nothing to lose, so the open it precedes needs no sweep.
 ///
 /// **Known gap.** Reclaimed tuples keep their slots (see `table_page`).
 pub struct TransactionManager {
@@ -68,6 +69,10 @@ struct Shared {
     /// Set from a commit's request for a pass until that pass begins, so
     /// that a busy server wakes the collector once per pass, not per commit.
     nudged: AtomicBool,
+    /// Set when a pass gave up on an item it had taken off the queue. Only
+    /// a sweep finds that item after this, so a shutdown may no longer
+    /// promise that it left nothing to sweep.
+    gave_up: AtomicBool,
     /// Wakes the collector when a pass is requested or it should stop.
     wake: Condvar,
     /// Wakes `wait_for_gc` callers when a pass finishes.
@@ -101,6 +106,7 @@ impl TransactionManager {
             deferring: RwLock::new(()),
             passes: Mutex::new(Passes::default()),
             nudged: AtomicBool::new(false),
+            gave_up: AtomicBool::new(false),
             wake: Condvar::new(),
             finished: Condvar::new(),
         });
@@ -153,7 +159,8 @@ impl TransactionManager {
     /// Passes may run at once; two never reclaim the same tuple. If
     /// reclaiming a tuple or removing an entry fails, the others are still
     /// done and the first error is returned; that tuple stays on its page,
-    /// wasting its space, or that entry in its index, and is not retried.
+    /// wasting its space, or that entry in its index, and is not retried,
+    /// which `drain_garbage` reports from then on.
     pub fn garbage_collect(&self) -> Result<()> {
         self.shared.garbage_collect()
     }
@@ -176,6 +183,26 @@ impl TransactionManager {
                 "the garbage collector thread died"
             );
         }
+    }
+
+    /// Collects everything the queue holds, so that the restart that loses
+    /// the queue loses no garbage with it, and returns whether garbage
+    /// collection has in the end collected everything it was given. For a
+    /// shutdown, which may skip the next open's sweep only if that is so.
+    ///
+    /// No transaction may be running: the watermark then stands at
+    /// `next_tid`, past every Tid in the queue, so one pass takes all of
+    /// it. The wait first leaves the collector idle, so no pass is holding
+    /// items it has taken off the queue. An item a pass keeps is one a
+    /// version a reader may see still needs, and the writer of that version
+    /// queues the item again when it retires or rolls back (see
+    /// `index_versions`), so keeping is not losing. Giving up on an item
+    /// is, and so is a queue a running transaction kept items in.
+    pub fn drain_garbage(&self) -> Result<bool> {
+        self.wait_for_gc();
+        self.garbage_collect()?;
+        let queued = !self.shared.garbage.lock().is_empty();
+        Ok(!queued && !self.shared.gave_up.load(Ordering::Acquire))
     }
 
     /// Reclaims every tuple of `heap` that a pass would, found by scanning
@@ -378,7 +405,13 @@ impl Shared {
             let _deferring = self.deferring.write();
             deferred.into_iter().for_each(|work| work());
         }
-        first_error.map_or(Ok(()), Err)
+        match first_error {
+            None => Ok(()),
+            Some(e) => {
+                self.gave_up.store(true, Ordering::Release);
+                Err(e)
+            }
+        }
     }
 
     /// Reclaims the tuple at `rid` of `heap` if no reader at or above

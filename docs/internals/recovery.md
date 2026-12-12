@@ -10,13 +10,14 @@ It does this with a write-ahead log (WAL) and the ARIES recovery algorithm, adap
 
 ## The files on disk
 
-A database named `app` is three kinds of file:
+A database named `app` is four kinds of file:
 
 | File | What it holds |
 |---|---|
 | `app.db` | The pages: table pages, B+ tree pages, the catalog. Written lazily, in any order. |
 | `app.log.00000001`, `app.log.00000002`, ... | The log, split into 64 MiB segments. Appended in order, and synced at commit. |
 | `app.meta` | The last checkpoint (ARIES's "master record") and the page directory. Replaced with one atomic rename. |
+| `app.clean` | Empty, and there only between a shutdown that left no garbage and the next open, which removes it. See [the startup sweep](#skipping-it-after-a-clean-shutdown). |
 
 The rule that makes the rest work is that **a page is written to `app.db` only after every log record that changed it is synced to the log.** The log is therefore always at least as new as the pages, and recovery can rebuild any page from it.
 
@@ -238,9 +239,9 @@ A **sharp** checkpoint writes every dirty page first. A clean shutdown (`Storage
 
 Opening a database runs, in order:
 
-1. `storage::open` ([`wal.rs`](../../crates/storage/src/wal.rs)) opens the log and `app.meta`.
+1. `storage::open` ([`wal.rs`](../../crates/storage/src/wal.rs)) locks `app.db`, takes `app.clean` if it is there, and opens the log and `app.meta`.
 2. `recovery::recover` ([`recovery.rs`](../../crates/storage/src/wal/recovery.rs)) runs analysis, redo and undo, then a sharp checkpoint.
-3. `Database::open` ([`database.rs`](../../crates/hamilton-server/src/database.rs)) opens the catalog, then runs the [startup sweep](#the-startup-sweep).
+3. `Database::open` ([`database.rs`](../../crates/hamilton-server/src/database.rs)) opens the catalog, then runs the [startup sweep](#the-startup-sweep), unless `app.clean` was there.
 4. The server starts accepting connections.
 
 Here is a running example. The last checkpoint was taken at LSN 1000. Then:
@@ -291,9 +292,24 @@ Recovery ends with a sharp checkpoint. It then checks that no page is dirty and 
 
 ## The startup sweep
 
-Garbage collection keeps its to-do list in memory, so a crash loses it. Some garbage never joins that list at all: rows that undo left deleted at `ts 0`, and catalog rows of an undone CREATE. So `Database::open` runs `Catalog::sweep` after recovery and before the server accepts connections. It scans every heap and index, and removes dead rows and unneeded index entries with garbage collection's own code (see [Index management](index-management.md)).
+Garbage collection keeps its to-do list in memory, so a crash loses it. Some garbage never joins that list at all: rows that undo left deleted at `ts 0`, and the catalog rows a DDL statement deletes or an undone CREATE leaves deleted, which it writes outside its transaction's write set (`Transaction::undoable`). So an open that follows a crash runs `Catalog::sweep` after recovery and before the server accepts connections. It scans every heap and index, and removes dead rows and unneeded index entries with garbage collection's own code (see [Index management](index-management.md)).
 
-It runs after recovery, not during it, because deciding whether an index entry is still needed requires decoding the row's key, and that needs the catalog's schema. Its changes are `System` records, and each leaves a valid state on its own, so a crash mid-sweep just means the next open sweeps again. It works in fixed batches, so its memory does not grow with the amount of garbage. It reads the whole database, so startup time grows with its size: about 330 ms for 300k rows.
+It runs after recovery, not during it, because deciding whether an index entry is still needed requires decoding the row's key, and that needs the catalog's schema. Its changes are `System` records, and each leaves a valid state on its own, so a crash mid-sweep just means the next open sweeps again. It works in fixed batches, so its memory does not grow with the amount of garbage. It reads the whole database, so startup time grows with its size: about 330 ms for 300k rows, and far longer than a restart should take once the database is tens of gigabytes. The one pass that costs the most is the index pass, which reads the row behind every entry.
+
+### Skipping it after a clean shutdown
+
+A shutdown that collects all the garbage itself leaves the next open nothing to sweep. `Database::close` therefore:
+
+1. drains the queue (`TransactionManager::drain_garbage`). Every session is gone, so no transaction is running, the watermark stands at the next Tid, and one pass collects everything queued. The pass is bounded by what the queue holds, which is what accumulated since the last pass, not by the size of the database;
+2. sweeps the system tables (`Catalog::sweep_system`), the one place garbage never reaches the queue. That costs the schema's pages, not the data's;
+3. takes the sharp checkpoint, as before;
+4. creates `app.clean`, an empty file, and syncs it and its directory.
+
+Opening removes `app.clean`, durably, under the database's lock and before anything writes. If it was there, the open skips the sweep and logs `skipped the sweep: the last shutdown was clean`. So the marker is the shutdown's promise that it left no garbage, and the promise is consumed by the first open that reads it: a crash during that run, or during the open itself, leaves no marker and the next open sweeps.
+
+Nothing else may leave garbage outside the queue. The queue itself keeps an item only while a version a reader may see needs it, and whoever still needs it queues the item again when it retires or rolls it back, so an item kept is not an item lost. An item a pass **gave up** on is lost, since a pass never retries one, and `drain_garbage` reports that and the shutdown then leaves the marker off. The two kinds of garbage a crash leaves, a lost queue and the rows undo left deleted, both come with a crash, which leaves no marker anyway.
+
+**The marker belongs to the files beside it.** Restoring a `.db`, `.meta` and log from a backup into a directory that still holds an older `.clean` would skip a sweep those files need. Move or delete the marker with them.
 
 ## Rules for new code
 
@@ -307,6 +323,7 @@ Breaking one of these makes some crash unrecoverable:
 - Log anything a committed row depends on, such as a sequence's log-ahead, before that row's `Commit`.
 - Give a new kind of record a row in `TxnStatus::after`, and log it through a `TxnLog` in the state the row allows. Decide what the undo walk and `txn_log::complete` do with it.
 - Bump the log's `VERSION` when the record format, or the order `TxnStatus::after` allows, changes.
+- Write only catalog rows through `Transaction::undoable`. A clean shutdown collects the garbage that leaves by sweeping the system tables alone, and would not find it anywhere else.
 
 ## Crash tests
 

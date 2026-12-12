@@ -8,12 +8,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use catalog::{Catalog, SWEEP_BATCH};
+use catalog::{Catalog, SWEEP_BATCH, Swept};
 use common::{DataType, Value};
 use parser::Statement;
 use planner::{Described, EngineError, ExecutionEngine, Output, TransactionStatus};
 use storage::Storage;
 use storage::buffer::buffer_pool_manager::DEFAULT_POOL_SIZE;
+use storage::concurrency::transaction_manager::TransactionManager;
 use storage::disk::fs::OsFs;
 use storage::wal::{CHECKPOINT_INTERVAL, SEGMENT_SIZE};
 
@@ -23,14 +24,16 @@ pub struct Database {
     /// Never runs a statement. Sessions are made from it so that they share
     /// its transaction manager.
     root: ExecutionEngine,
+    swept: Option<Swept>,
 }
 
 impl Database {
     /// Opens the database stored at `path`, creating it if there is none,
     /// recovers what a crash left behind, and collects the garbage that
-    /// garbage collection lost with the restart (`Catalog::sweep`). Its
-    /// `.meta` file and log segments sit next to it. Fails if another
-    /// process has it open.
+    /// garbage collection lost with the restart (`Catalog::sweep`), unless
+    /// the last shutdown left none. Its `.meta` file, log segments and, after
+    /// a clean shutdown, its `.clean` marker sit next to it. Fails if
+    /// another process has it open.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with(path, DEFAULT_POOL_SIZE, SEGMENT_SIZE)
     }
@@ -54,18 +57,28 @@ impl Database {
         log::info!("recovered in {} ms", started.elapsed().as_millis());
         let catalog = Arc::new(Catalog::open(Arc::clone(&storage.bpm))?);
         let root = ExecutionEngine::new(Arc::clone(&catalog));
-        let started = Instant::now();
-        let swept = catalog.sweep(root.transaction_manager(), SWEEP_BATCH)?;
-        log::info!(
-            "swept {} dead tuples and {} index entries in {} ms",
-            swept.tuples,
-            swept.entries,
-            started.elapsed().as_millis()
-        );
+        let swept = match storage.shutdown_was_clean() {
+            true => {
+                log::info!("skipped the sweep: the last shutdown was clean");
+                None
+            }
+            false => {
+                let started = Instant::now();
+                let swept = catalog.sweep(root.transaction_manager(), SWEEP_BATCH)?;
+                log::info!(
+                    "swept {} dead tuples and {} index entries in {} ms",
+                    swept.tuples,
+                    swept.entries,
+                    started.elapsed().as_millis()
+                );
+                Some(swept)
+            }
+        };
         Ok(Self {
             storage,
             catalog,
             root,
+            swept,
         })
     }
 
@@ -82,6 +95,12 @@ impl Database {
         &self.catalog
     }
 
+    /// What the startup sweep collected when this database was opened, or
+    /// `None` if the last shutdown left no garbage and it was skipped.
+    pub fn swept(&self) -> Option<Swept> {
+        self.swept
+    }
+
     /// A new session, outside a transaction block.
     pub fn session(&self) -> Session<'_> {
         Session {
@@ -90,18 +109,49 @@ impl Database {
         }
     }
 
-    /// Saves the sequences, takes a checkpoint and closes the files, so the
-    /// next open has nothing to recover and skips no identity value. Every
-    /// session has been dropped by now, rolling back the blocks they had
-    /// open.
+    /// Collects every piece of garbage left, saves the sequences, takes a
+    /// checkpoint and closes the files, so the next open has nothing to
+    /// recover, skips no identity value and, once the garbage really is all
+    /// in, skips its sweep. Every session has been dropped by now, rolling
+    /// back the blocks they had open, so no transaction is running.
+    ///
+    /// Collecting means draining the queue and sweeping the system tables,
+    /// whose dead rows never join it. Both are cheap: the queue is in
+    /// memory and the system tables hold the schema, not the data.
     pub fn close(self) -> Result<()> {
+        let started = Instant::now();
+        let collected = collect_garbage(self.root.transaction_manager(), &self.catalog);
+        let ms = started.elapsed().as_millis();
         // Dropping the last engine stops the garbage collector, which
         // writes pages.
         drop(self.root);
         self.catalog.save_sequences()?;
-        self.storage.close()?;
+        match collected {
+            Ok(true) => {
+                log::info!("collected the garbage left in {ms} ms");
+                self.storage.close_drained()?;
+            }
+            Ok(false) => {
+                log::warn!("kept some garbage after {ms} ms, so the next open sweeps");
+                self.storage.close()?;
+            }
+            Err(e) => {
+                log::warn!("collecting the garbage left failed, so the next open sweeps: {e}");
+                self.storage.close()?;
+            }
+        }
         Ok(())
     }
+}
+
+/// Collects all the garbage a shutdown can, and returns whether that was
+/// all there is, so the next open may skip its sweep. See
+/// [`TransactionManager::drain_garbage`] and [`Catalog::sweep_system`] for
+/// what each half leaves behind.
+fn collect_garbage(tm: &TransactionManager, catalog: &Catalog) -> Result<bool> {
+    let drained = tm.drain_garbage()?;
+    log::info!("swept {} dead catalog rows", catalog.sweep_system(tm)?);
+    Ok(drained)
 }
 
 /// One connection's statements and transaction state. Dropping it rolls

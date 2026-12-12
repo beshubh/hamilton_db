@@ -218,8 +218,14 @@ class Db:
                 pass
         return total
 
+    def unmark_clean(self):
+        """Removes the marker the last clean shutdown left, so the next open
+        sweeps the database instead of trusting it."""
+        (self.dir / "crash.clean").unlink()
+
     def swept(self) -> tuple[int, int] | None:
-        """What the last open's sweep collected: dead tuples, index entries."""
+        """What the last open's sweep collected: dead tuples, index entries,
+        or None if it skipped the sweep after a clean shutdown."""
         for line in self.runs[-1].log:
             if match := SWEPT.search(line):
                 return int(match[1]), int(match[2])
@@ -933,7 +939,8 @@ def repeated_crashes(rng, db, failures, notes):
     """Three crashes of a mixed workload; then a crash with a block open
     that inserted 20,000 rows, and two kills while the server opens, the
     first while recovery undoes that block and the second during the sweep;
-    then a clean restart, whose sweep must find nothing."""
+    then a clean restart, which must skip the sweep, and one more with
+    the marker removed, whose sweep must find nothing."""
     setup(db.start(), Bank.SCHEMA + Keys.SCHEMA + Ids.SCHEMA
           + ["CREATE TABLE bulk (id INT PRIMARY KEY, pad VARCHAR(40) NOT NULL)"])
     bank, keys, ids = Bank(), Keys(), Ids()
@@ -979,12 +986,18 @@ def repeated_crashes(rng, db, failures, notes):
                         f"during the sweep; the last landed {' and '.join(phases)}")
     db.stop()
     conn = db.start()
+    if (skipped := db.swept()) is not None:
+        failures.append(f"a clean restart swept {skipped} instead of skipping the sweep")
+    check(conn)
+    db.stop()
+    db.unmark_clean()
+    conn = db.start()
     if (swept := db.swept()) != (0, 0):
-        failures.append(f"a clean restart's sweep collected {swept} tuples and entries, not none")
+        failures.append(f"the sweep a clean shutdown skips would have collected {swept}, not none")
     check(conn)
     notes.append(bank.summary())
     notes.append(f"kills while opening landed {' and '.join(phases)} on try {attempt}; "
-                 f"the clean restart swept {swept}")
+                 f"the clean restart skipped the sweep, which would have swept {swept}")
 
 
 def kill_during_recovery(rng, db) -> str:
