@@ -23,7 +23,7 @@ pub use txn_log::TxnLog;
 use crate::buffer::buffer_pool_manager::BufferPoolManager;
 use crate::disk::disk_manager::DiskManager;
 use crate::disk::fs::{Fs, OsFs};
-use crate::error::Result;
+use crate::error::{Result, StorageError};
 use checkpoint::Checkpointer;
 use log::Log;
 
@@ -35,11 +35,79 @@ pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(300);
 /// removing one costs a directory sync.
 pub const SEGMENT_SIZE: u64 = 64 << 20;
 
-/// Segments the log grows by before a checkpoint is taken anyway. Each
-/// checkpoint writes every dirty page, and the first change to each page
-/// after it logs a full page image, so taking them often floods the disk
-/// and the log under random writes.
-pub const CHECKPOINT_SEGMENTS: u64 = 16;
+/// `WalOptions`' defaults for the rest.
+pub const MIN_WAL_SIZE: u64 = 250 << 20;
+pub const MAX_WAL_SIZE: u64 = 1 << 30;
+pub const MAX_SPARES: usize = 32;
+
+/// How large the log's files grow, and how many retired segments it keeps
+/// to write over (see `Log::keeps`). A segment counts as `segment_size`
+/// bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalOptions {
+    /// A batch starts a new segment once the last holds this many bytes.
+    pub segment_size: u64,
+    /// Spares are kept up to this many bytes, however little the log needed
+    /// lately.
+    pub min_size: u64,
+    /// The live log stays under this: a checkpoint is taken once it grows by
+    /// half of it. Spares hold at most this much more. Each checkpoint
+    /// writes every dirty page, and the first change to each page after it
+    /// logs a full page image, so taking them often floods the disk and the
+    /// log under random writes.
+    pub max_size: u64,
+    /// Most spares kept; 0 keeps none.
+    pub max_spares: usize,
+}
+
+impl Default for WalOptions {
+    fn default() -> Self {
+        Self {
+            segment_size: SEGMENT_SIZE,
+            min_size: MIN_WAL_SIZE,
+            max_size: MAX_WAL_SIZE,
+            max_spares: MAX_SPARES,
+        }
+    }
+}
+
+impl WalOptions {
+    pub(crate) fn checkpoint_growth(&self) -> u64 {
+        (self.max_size / 2).max(self.segment_size)
+    }
+
+    /// The defaults with segments of `segment_size`, each size bound raised
+    /// to one segment if it is smaller.
+    pub fn with_segment_size(segment_size: u64) -> Self {
+        Self {
+            segment_size,
+            min_size: MIN_WAL_SIZE.max(segment_size),
+            max_size: MAX_WAL_SIZE.max(segment_size),
+            max_spares: MAX_SPARES,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        let Self {
+            segment_size,
+            min_size,
+            max_size,
+            ..
+        } = *self;
+        let invalid = |msg: String| Err(StorageError::InvalidWalOptions(msg));
+        if min_size > max_size {
+            return invalid(format!(
+                "the minimum size {min_size} is above the maximum size {max_size}"
+            ));
+        }
+        if min_size < segment_size {
+            return invalid(format!(
+                "the minimum size {min_size} is below the segment size {segment_size}"
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// An open database: its buffer pool, and the thread that takes its
 /// checkpoints. Dropping it stops the thread and writes nothing, as a crash
@@ -64,20 +132,16 @@ impl Storage {
 /// first: every change the log holds is back in the pages when this
 /// returns. Fails with `DatabaseLocked` if another process has it open.
 pub fn open(path: impl AsRef<Path>, pool_size: usize) -> Result<Storage> {
-    open_with(
+    open_with_options(
         Arc::new(OsFs),
         path,
         pool_size,
         Some(CHECKPOINT_INTERVAL),
-        SEGMENT_SIZE,
+        WalOptions::default(),
     )
 }
 
-/// `open` on the files of `fs`, starting a log segment once the last holds
-/// `segment_size` bytes, and taking a fuzzy checkpoint every
-/// `checkpoint_interval`, or sooner once the log grows by
-/// [`CHECKPOINT_SEGMENTS`] segments.
-/// With no interval it takes none.
+/// `open_with_options` with `WalOptions::with_segment_size(segment_size)`.
 pub fn open_with(
     fs: Arc<dyn Fs>,
     path: impl AsRef<Path>,
@@ -85,18 +149,38 @@ pub fn open_with(
     checkpoint_interval: Option<Duration>,
     segment_size: u64,
 ) -> Result<Storage> {
+    open_with_options(
+        fs,
+        path,
+        pool_size,
+        checkpoint_interval,
+        WalOptions::with_segment_size(segment_size),
+    )
+}
+
+/// `open` on the files of `fs`, with the log sized by `wal`, taking a fuzzy
+/// checkpoint every `checkpoint_interval`, or sooner once the log grows by
+/// half of `wal.max_size`: a checkpoint keeps the log back to the one before,
+/// so the live log then stays under `max_size`, with room for spares. With no
+/// interval it takes none. Fails with `InvalidWalOptions`, before it touches a
+/// file, if `wal` is invalid.
+pub fn open_with_options(
+    fs: Arc<dyn Fs>,
+    path: impl AsRef<Path>,
+    pool_size: usize,
+    checkpoint_interval: Option<Duration>,
+    wal: WalOptions,
+) -> Result<Storage> {
+    wal.validate()?;
     let path = path.as_ref();
     // Opening the log writes to it, so it waits for the disk manager to
     // lock the database.
     let disk = Arc::new(DiskManager::open(Arc::clone(&fs), path)?);
-    let log = Log::open(fs, path.with_extension("log"), segment_size)?;
+    let log = Log::open_with(fs, path.with_extension("log"), wal)?;
     let bpm = Arc::new(BufferPoolManager::new(pool_size, disk, log));
     recovery::recover(&bpm)?;
     let checkpointer = checkpoint_interval
-        .map(|interval| {
-            let log_growth = segment_size.saturating_mul(CHECKPOINT_SEGMENTS);
-            Checkpointer::start(Arc::clone(&bpm), interval, log_growth)
-        });
+        .map(|interval| Checkpointer::start(Arc::clone(&bpm), interval, wal.checkpoint_growth()));
     Ok(Storage { bpm, checkpointer })
 }
 

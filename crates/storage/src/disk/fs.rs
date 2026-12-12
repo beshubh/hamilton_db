@@ -7,6 +7,7 @@ use std::io::{self, Write};
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Opens, reads and replaces files. `OsFs` is the real file system.
 pub trait Fs: Send + Sync {
@@ -27,6 +28,54 @@ pub trait Fs: Send + Sync {
 
     /// The names of the files in `dir`, the current directory if empty.
     fn list(&self, dir: &Path) -> io::Result<Vec<OsString>>;
+
+    /// Whether a file that is done with is worth keeping to be written over
+    /// rather than removed. Overwriting a file's blocks costs a sync far less
+    /// than writing new ones, which also changes the file system's records.
+    fn recycles(&self) -> bool {
+        false
+    }
+
+    /// Renames `from` to `to` in one durable step. Only called if
+    /// `recycles`.
+    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// `inner`, keeping log segments that are done with to be written over.
+pub struct RecyclingFs(pub Arc<dyn Fs>);
+
+impl Fs for RecyclingFs {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        self.0.open(path)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        self.0.read(path)
+    }
+
+    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.0.replace(path, bytes)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.0.remove(path)
+    }
+
+    fn list(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+        self.0.list(dir)
+    }
+
+    fn recycles(&self) -> bool {
+        true
+    }
+
+    /// `from` and `to` are in the same directory.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)?;
+        sync_parent_dir(to)
+    }
 }
 
 /// A file opened by an `Fs`, read and written at offsets.

@@ -7,6 +7,12 @@
 //! ends. No record spans two segments, and none is at `INVALID_LSN`.
 //! Flushes cut at record boundaries, so the record at `lsn` is durable
 //! exactly when `lsn < durable_end()`.
+//!
+//! On an `Fs` that recycles, a segment that is done with is renamed to
+//! `<path>.spare.<n>`, if `Log::keeps` allows, and later written over as a
+//! new segment. What it still holds is never read as records: each is
+//! sealed with its own LSN, and all of those are below the new segment's. A
+//! fresh log starts the LSNs again, so it first removes any spares.
 
 use std::ffi::OsString;
 use std::io;
@@ -20,9 +26,9 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
 use crate::disk::fs::{Fs, FsFile};
 use crate::error::{Result, StorageError};
-use crate::wal::fatal;
 use crate::wal::record::{HEADER_SIZE, Record, RecordBuf, record_len, seal};
 use crate::wal::txn_log::Att;
+use crate::wal::{WalOptions, fatal};
 
 /// Bytes before the first record in a segment: magic, version, padding, the
 /// first record's LSN, and reserved space.
@@ -55,8 +61,7 @@ pub struct Log {
     fs: Arc<dyn Fs>,
     /// Segment `n` is this path with `.n`, eight digits at least, appended.
     path: PathBuf,
-    /// A batch starts a new segment once the last holds this many bytes.
-    segment_size: u64,
+    sizes: WalOptions,
     tail: Mutex<Tail>,
     /// Held by the caller writing a batch.
     io: Mutex<Io>,
@@ -71,6 +76,12 @@ pub struct Log {
     /// later record can be made durable after it.
     failed: AtomicBool,
     num_syncs: AtomicUsize,
+    /// Segments no longer part of the log, to be written over.
+    spares: Mutex<Vec<PathBuf>>,
+    /// Numbers the spares' names.
+    next_spare: AtomicU64,
+    /// Bytes of log the database is expected to need at once (see `keeps`).
+    estimate: AtomicU64,
 }
 
 struct Tail {
@@ -107,11 +118,19 @@ impl Segment {
 }
 
 impl Log {
+    /// `open_with` with `WalOptions::with_segment_size(segment_size)`.
+    pub fn open(fs: Arc<dyn Fs>, path: impl AsRef<Path>, segment_size: u64) -> Result<Self> {
+        Self::open_with(fs, path, WalOptions::with_segment_size(segment_size))
+    }
+
     /// Opens the log whose segments are `path` with a number appended,
     /// creating the first if there is none, and cuts the last segment at its
-    /// first torn record. Fails with `CorruptLog` if a segment is missing or
-    /// does not go on from where the one before it ends.
-    pub fn open(fs: Arc<dyn Fs>, path: impl AsRef<Path>, segment_size: u64) -> Result<Self> {
+    /// first torn record. Removes the spares `keeps` does not allow. Fails
+    /// with `InvalidWalOptions` if `sizes` are, and with `CorruptLog` if a
+    /// segment is missing or does not go on from where the one before it
+    /// ends.
+    pub fn open_with(fs: Arc<dyn Fs>, path: impl AsRef<Path>, sizes: WalOptions) -> Result<Self> {
+        sizes.validate()?;
         let path = path.as_ref().to_path_buf();
         let mut segments: Vec<Segment> = Vec::new();
         for seq in segment_numbers(&*fs, &path)? {
@@ -131,9 +150,16 @@ impl Log {
             }
             segments.push(Segment { seq, base, file });
         }
-        if segments.is_empty() {
-            segments.push(create_segment(&*fs, &path, 1, FIRST_LSN)?);
+        let mut spares = spare_files(&*fs, &path)?;
+        if segments.is_empty() || !fs.recycles() {
+            for (_, spare) in spares.drain(..) {
+                fs.remove(&spare)?;
+            }
         }
+        if segments.is_empty() {
+            segments.push(create_segment(&*fs, &path, 1, FIRST_LSN, None)?);
+        }
+        let next_spare = spares.iter().map(|&(n, _)| n + 1).max().unwrap_or(0);
 
         let last = segments.last().expect("the log has a segment").clone();
         let file_end = last.file_end()?;
@@ -146,10 +172,10 @@ impl Log {
             last.file.set_size(offset_of(last.base, end))?;
             last.file.sync()?;
         }
-        Ok(Self {
+        let log = Self {
             fs,
             path,
-            segment_size,
+            sizes,
             tail: Mutex::new(Tail {
                 start: end,
                 buf: Vec::with_capacity(BUFFER_SIZE),
@@ -166,7 +192,20 @@ impl Log {
             durable_end: AtomicU64::new(end),
             failed: AtomicBool::new(false),
             num_syncs: AtomicUsize::new(0),
-        })
+            spares: Mutex::new(spares.into_iter().map(|(_, spare)| spare).collect()),
+            next_spare: AtomicU64::new(next_spare),
+            estimate: AtomicU64::new(0),
+        };
+        let live = log.segments.read().len();
+        let mut spares = log.spares.lock();
+        log.estimate
+            .store(log.bytes(live + spares.len()), Ordering::Relaxed);
+        while !log.keeps(spares.len()) {
+            log.fs
+                .remove(&spares.pop().expect("keeps allows zero spares"))?;
+        }
+        drop(spares);
+        Ok(log)
     }
 
     /// Appends `record`, which `RecordBuf::finish` has ended, and returns
@@ -268,8 +307,17 @@ impl Log {
     /// a new segment first if the last is full: every record before `start`
     /// is durable by now, so a segment is never left behind with a torn end.
     fn write_batch(&self, io: &mut Io, start: Lsn) -> Result<()> {
-        if start - io.segment.base >= self.segment_size {
-            let segment = create_segment(&*self.fs, &self.path, io.segment.seq + 1, start)?;
+        if start - io.segment.base >= self.sizes.segment_size {
+            // Only the last segment may hold anything past its records, as
+            // one written over a spare does.
+            let end = offset_of(io.segment.base, start);
+            if self.fs.recycles() && io.segment.file.size()? > end {
+                io.segment.file.set_size(end)?;
+                io.segment.file.sync()?;
+            }
+            let spare = self.spares.lock().pop();
+            let seq = io.segment.seq + 1;
+            let segment = create_segment(&*self.fs, &self.path, seq, start, spare)?;
             self.segments.write().push(segment.clone());
             io.segment = segment;
         }
@@ -396,19 +444,68 @@ impl Log {
 
     /// Removes, oldest first, every segment whose records all come before
     /// `lsn`, except the last. Each removal is durable before the next
-    /// starts, so a crash leaves the rest numbered without a gap.
+    /// starts, so a crash leaves the rest numbered without a gap. A
+    /// checkpoint calls it once, so it first updates `estimate`.
     pub fn remove_segments_before(&self, lsn: Lsn) -> Result<()> {
+        let used = self.bytes(self.segments.read().len());
+        let estimate = self.estimate.load(Ordering::Relaxed);
+        let estimate = if used >= estimate {
+            used
+        } else {
+            estimate - (estimate - used) / 10
+        };
+        self.estimate.store(estimate, Ordering::Relaxed);
         loop {
             let oldest = match &self.segments.read()[..] {
                 [oldest, next, ..] if next.base <= lsn => oldest.seq,
                 _ => return Ok(()),
             };
-            self.fs.remove(&segment_path(&self.path, oldest))?;
+            self.retire(&segment_path(&self.path, oldest))?;
             let mut segments = self.segments.write();
             if segments.first().is_some_and(|s| s.seq == oldest) {
                 segments.remove(0);
             }
         }
+    }
+
+    /// Takes the segment file at `path` out of the log, durably.
+    fn retire(&self, path: &Path) -> Result<()> {
+        let spares = self.spares.lock().len();
+        if self.fs.recycles() && self.keeps(spares + 1) {
+            let n = self.next_spare.fetch_add(1, Ordering::Relaxed);
+            let spare = spare_path(&self.path, n);
+            self.fs.rename(path, &spare)?;
+            self.spares.lock().push(spare);
+        } else {
+            self.fs.remove(path)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the log may keep `spares` spares: at most `max_spares`, and
+    /// at most `clamp(estimate, min_size, max_size)` bytes, each counted as a
+    /// segment. They come on top of the live log, which `max_size` bounds by
+    /// its checkpoints. At each checkpoint `estimate` moves toward the live
+    /// segments' size, all the way if that is larger, else a tenth of the
+    /// way, as Postgres's checkpoint distance estimate does. Open starts it
+    /// at the size of the files it finds.
+    fn keeps(&self, spares: usize) -> bool {
+        let WalOptions {
+            min_size,
+            max_size,
+            max_spares,
+            ..
+        } = self.sizes;
+        let target = self
+            .estimate
+            .load(Ordering::Relaxed)
+            .clamp(min_size, max_size);
+        spares <= max_spares && self.bytes(spares) <= target
+    }
+
+    /// The size of `files` segments.
+    fn bytes(&self, files: usize) -> u64 {
+        (files as u64).saturating_mul(self.sizes.segment_size)
     }
 
     /// LSN of the oldest record the log can hold.
@@ -567,11 +664,45 @@ fn segment_numbers(fs: &dyn Fs, path: &Path) -> Result<Vec<u64>> {
     Ok(numbers)
 }
 
-/// Creates segment `seq`, whose first record will be at `base`. The file
-/// appears whole with its header, or not at all.
-fn create_segment(fs: &dyn Fs, path: &Path, seq: u64, base: Lsn) -> Result<Segment> {
+fn spare_path(path: &Path, n: u64) -> PathBuf {
+    let mut name = OsString::from(path.as_os_str());
+    name.push(format!(".spare.{n}"));
+    PathBuf::from(name)
+}
+
+/// The spares of the log at `path`, each with its number.
+fn spare_files(fs: &dyn Fs, path: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!("{name}.spare.");
+    let files = fs.list(path.parent().unwrap_or(Path::new("")))?;
+    Ok(files
+        .iter()
+        .filter_map(|file| file.to_str()?.strip_prefix(&prefix)?.parse().ok())
+        .map(|n| (n, spare_path(path, n)))
+        .collect())
+}
+
+/// Creates segment `seq`, whose first record will be at `base`, over `spare`
+/// if there is one. The file appears with its header, or not at all.
+fn create_segment(
+    fs: &dyn Fs,
+    path: &Path,
+    seq: u64,
+    base: Lsn,
+    spare: Option<PathBuf>,
+) -> Result<Segment> {
     let path = segment_path(path, seq);
-    fs.replace(&path, &file_header(base))?;
+    match spare {
+        Some(spare) => {
+            let file = fs.open(&spare)?;
+            file.write_at(&file_header(base), 0)?;
+            file.sync()?;
+            fs.rename(&spare, &path)?;
+        }
+        None => fs.replace(&path, &file_header(base))?,
+    }
     let file = Arc::from(fs.open(&path)?);
     Ok(Segment { seq, base, file })
 }
