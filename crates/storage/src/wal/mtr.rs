@@ -262,6 +262,15 @@ impl<'a> Mtr<'a> {
             mut undo,
             always,
         } = std::mem::take(self.state.get_mut());
+        for page in &changed {
+            // Nothing writes a table page's tuples through `raw_mut`, but a
+            // page written whole gets no op to read, so it is read here.
+            if matches!(page.logging, Logging::Image)
+                && holds_a_deleted_tuple(page.guard.get_data())
+            {
+                self.bpm.sweep().flag(page.guard.page_id());
+            }
+        }
         let lsn = (!changed.is_empty() || !frees.is_empty() || always)
             .then(|| self.append(&changed, &frees, &ops, &undo));
         // `commit` runs this twice, the second time with no buffers to keep.
@@ -401,6 +410,28 @@ fn check_redo(changed: &[Changed], ops: &[u8]) {
     }
 }
 
+/// Whether `op` can leave the slot it changes holding a deleted tuple that
+/// garbage collection has yet to reclaim, so its page must be swept. Only
+/// the tuple's meta says so, and every op that writes one carries it.
+fn leaves_a_deleted_tuple(op: &PageOp<'_>) -> bool {
+    match *op {
+        PageOp::HeapInsert { meta, .. }
+        | PageOp::HeapSetTuple { meta, .. }
+        | PageOp::HeapSetMeta { meta, .. }
+        | PageOp::HeapPatch { meta, .. } => meta.is_deleted,
+        _ => false,
+    }
+}
+
+/// Whether `data` is a table page holding a deleted tuple that is not dead
+/// yet.
+pub(crate) fn holds_a_deleted_tuple(data: &[u8; PAGE_SIZE]) -> bool {
+    let Ok(page) = TablePage::new(data) else {
+        return false;
+    };
+    page.iter().any(|(_, meta, _)| meta.is_deleted)
+}
+
 impl Drop for Mtr<'_> {
     fn drop(&mut self) {
         let state = self.state.get_mut();
@@ -443,6 +474,7 @@ impl MtrPage<'_> {
             .is_none()
             .then(|| Box::new(crate::page::PageBuf(*self.data())));
         let undo_len = self.mtr.state.borrow().undo.len();
+        let page_id = self.page_id();
         if let Logged::Txn(_) = self.mtr.by {
             self.log_undo(&op)?;
         }
@@ -454,6 +486,9 @@ impl MtrPage<'_> {
         if let Err(e) = applied {
             self.mtr.state.borrow_mut().undo.truncate(undo_len);
             return Err(e);
+        }
+        if leaves_a_deleted_tuple(&op) {
+            self.mtr.bpm.sweep().flag(page_id);
         }
         let logging = self.logging.get_or_insert_with(|| Logging::Ops {
             runs: SmallVec::new(),

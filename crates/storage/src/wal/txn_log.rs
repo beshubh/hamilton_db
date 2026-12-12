@@ -15,6 +15,7 @@ use common::{INVALID_LSN, Lsn, PageId, Rid, TXN_UNCOMMITTED_BIT, TxnId};
 use crate::buffer::buffer_pool_manager::BufferPoolManager;
 use crate::error::{Result, StorageError};
 use crate::index::btree_index::BtreeIndex;
+use crate::sweep::Candidate;
 use crate::table::table_heap;
 use crate::table::table_page::TablePage;
 use crate::wal::mtr::Logged;
@@ -42,7 +43,7 @@ impl TxnStatus {
     pub(crate) fn after(status: Option<Self>, kind: Kind) -> Option<Option<Self>> {
         use TxnStatus::{Aborting, Committed, Running};
         let (from, to): (&[Option<Self>], _) = match kind {
-            Kind::Update => (&[None, Some(Running)], Some(Running)),
+            Kind::Update | Kind::Retired => (&[None, Some(Running)], Some(Running)),
             Kind::Commit => (&[Some(Running)], Some(Committed)),
             Kind::Abort => (&[Some(Running)], Some(Aborting)),
             Kind::Completion => (&[Some(Committed)], Some(Committed)),
@@ -320,8 +321,13 @@ impl<S> TxnLog<S> {
     }
 
     fn append(&self, kind: Kind) -> Lsn {
+        self.append_with(kind, |_| {})
+    }
+
+    fn append_with(&self, kind: Kind, body: impl FnOnce(&mut Vec<u8>)) -> Lsn {
         let appended = MARKER.with_borrow_mut(|record| {
             record.begin(kind, self.tid);
+            body(record.body());
             record.finish();
             self.bpm.log().append(record, |_| {})
         });
@@ -347,6 +353,20 @@ impl TxnLog<Running> {
 
     pub(crate) fn note_logged(&self) {
         self.state.logged.store(true, Ordering::Relaxed);
+    }
+
+    /// Logs the index entries `retired` as this transaction's, so that the
+    /// sweep after a crash checks them even if no checkpoint saved them. The
+    /// commit that follows makes them durable; an abort leaves them in the
+    /// log, where they cost the next sweep one lookup each.
+    pub(crate) fn retired(&self, retired: &[Candidate]) {
+        if retired.is_empty() {
+            return;
+        }
+        self.note_logged();
+        self.append_with(Kind::Retired, |body| {
+            retired.iter().for_each(|entry| entry.save(body));
+        });
     }
 
     fn has_records(&self) -> bool {

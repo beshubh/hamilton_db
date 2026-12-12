@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use common::{Rid, Tuple, TxnId};
+use common::{PageId, Rid, Tuple, TxnId};
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
+use crate::buffer::arc_replacer::AccessType;
 use crate::buffer::buffer_pool_manager::BufferPoolManager;
 use crate::concurrency::index_versions::{IndexedTable, TableEntry};
 use crate::concurrency::read_ts::ReadTimestamps;
@@ -15,8 +16,9 @@ use crate::concurrency::transaction::{Garbage, Outcome, Transaction};
 use crate::concurrency::watermark::Watermark;
 use crate::error::Result;
 use crate::index::{Index, IndexTrait, RowLocator};
-use crate::table::table_heap::TableHeap;
+use crate::table::table_heap::{self, TableHeap};
 use crate::table::undo_log::UndoLog;
+use crate::wal::mtr;
 
 /// Begins and ends transactions. It owns the watermark, the one undo log
 /// every table's versions go into, and the read timestamps of every table's
@@ -203,6 +205,55 @@ impl TransactionManager {
         self.garbage_collect()?;
         let queued = !self.shared.garbage.lock().is_empty();
         Ok(!queued && !self.shared.gave_up.load(Ordering::Acquire))
+    }
+
+    /// Reclaims every tuple a pass would on the table page `page_id`, one
+    /// the sweep's state flagged, and takes the flag off if the page is
+    /// left holding none. Returns how many it reclaimed. A page that is not
+    /// a table page any more holds nothing to reclaim.
+    ///
+    /// Needs no heap: a reclaim is a change to the tuple's own page, so the
+    /// sweep never has to find out which table a flagged page belongs to.
+    /// For opening the database, when nothing else is writing: it takes the
+    /// flag off a page it read and found nothing on.
+    pub fn sweep_page(&self, page_id: PageId) -> Result<usize> {
+        let bpm = &self.shared.bpm;
+        let watermark = self.shared.watermark.get();
+        let mut reclaimed = 0;
+        for rid in table_heap::reclaimable_on(bpm, page_id, watermark)? {
+            reclaimed += usize::from(self.shared.reclaim_at(rid, watermark)?);
+        }
+        if reclaimed == 0 {
+            // Flagged by a write that an abort took back, or by one whose
+            // tuple another pass reclaimed.
+            let guard = bpm.checked_read_page(page_id, AccessType::Scan)?;
+            if !mtr::holds_a_deleted_tuple(guard.get_data()) {
+                bpm.sweep().unflag(page_id);
+            }
+        }
+        Ok(reclaimed)
+    }
+
+    /// Removes `key` for `locator` from `index`, one of `table`'s, if the
+    /// index holds that entry and no version a reader at or above the
+    /// watermark may see needs it: what a pass does with a retired entry,
+    /// for one the sweep's state named instead. Returns whether it removed
+    /// it.
+    pub fn sweep_entry(
+        &self,
+        table: &Arc<IndexedTable>,
+        index: &Arc<Index>,
+        key: &Tuple,
+        locator: &RowLocator,
+    ) -> Result<bool> {
+        let watermark = self.shared.watermark.get();
+        let entry = TableEntry {
+            table: Arc::clone(table),
+            index: Arc::clone(index),
+            key: key.clone(),
+            locator: locator.clone(),
+        };
+        self.shared.remove_entry_if_there(&entry, watermark)
     }
 
     /// Reclaims every tuple of `heap` that a pass would, found by scanning
@@ -422,6 +473,33 @@ impl Shared {
             self.read_ts.remove(rid);
         }
         Ok(reclaimed)
+    }
+
+    /// `reclaim` for a tuple whose heap the caller does not have.
+    fn reclaim_at(&self, rid: Rid, watermark: TxnId) -> Result<bool> {
+        let reclaimed = table_heap::reclaim_at(&self.bpm, rid, watermark)?;
+        if reclaimed {
+            self.read_ts.remove(rid);
+        }
+        Ok(reclaimed)
+    }
+
+    /// `remove_entry` for an entry the index may not even hold, which the
+    /// sweep's state can name: one a crash interrupted the removal of, one
+    /// an abort put back in use, or one logged for a tree whose header page
+    /// another tree has since taken. Whether a version needs an entry is
+    /// only asked about entries that are there.
+    fn remove_entry_if_there(&self, entry: &TableEntry, watermark: TxnId) -> Result<bool> {
+        let _entries = self.entry_lock.write();
+        let mut found = Vec::new();
+        entry.index.scan_key(&entry.key, &mut found)?;
+        if !found.contains(&entry.locator) {
+            return Ok(false);
+        }
+        if entry.is_needed(watermark, &self.undo)? {
+            return Ok(false);
+        }
+        entry.index.delete_entry(&entry.key, &entry.locator)
     }
 
     /// Removes `entry` from its index unless a reader at or above

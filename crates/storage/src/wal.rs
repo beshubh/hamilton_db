@@ -68,6 +68,9 @@ impl Storage {
     /// in last, so it is there only once every page this run wrote is.
     pub fn close_drained(self) -> Result<()> {
         let clean = self.clean.clone();
+        // The checkpoint then saves a sweep state with nothing in it, which
+        // is what the marker promises; see `crate::sweep`.
+        self.bpm.sweep().collected();
         self.close()?;
         clean.record()
     }
