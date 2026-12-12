@@ -2,10 +2,11 @@
 //! Postgres wire protocol (see the `wire` crate), one session per
 //! connection.
 
+pub mod config;
 mod connection;
 pub mod database;
 mod extended;
 mod server;
 
-pub use database::{Database, Session};
+pub use database::{Database, Options, Session};
 pub use server::{DEFAULT_PORT, Server, ShutdownHandle};
