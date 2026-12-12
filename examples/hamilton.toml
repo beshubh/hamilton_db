@@ -1,0 +1,22 @@
+# hamilton-server reads this from --config FILE, or else from hamilton.toml
+# beside the database. Every key is optional, and a command-line flag with
+# the same name (_ spelled -) overrides it. The values here are the defaults.
+#
+# Sizes are a number of bytes or a string with a binary unit: "512KiB",
+# "64MiB", "1GiB". K, M and G work too, and KB, MB and GB mean KiB, MiB, GiB.
+
+host = "127.0.0.1"
+port = 6942               # 0 picks a free port
+# database = "hamilton.db"  # relative to the server's working directory
+
+pool_size = 16384         # 4 KiB frames in the buffer pool, at least 64
+
+log_segment_size = "64MiB"  # log growth that starts a new segment, at least 64KiB
+wal_min_size = "250MiB"     # spares are kept up to this much however little the log needed; at least log_segment_size
+wal_max_size = "1GiB"       # live log limit, a checkpoint is taken at half of it; spares hold at most this much more; at least wal_min_size
+wal_max_spares = 32         # retired segments kept to be written over; 0 keeps none
+recycle_log = true          # write new segments over old ones instead of removing them
+
+direct_io = false         # read and write the database file around the OS page cache
+flusher = false           # write back pages about to be evicted on a background thread
+io_uring = false          # write database pages through an io_uring (Linux)

@@ -1,7 +1,7 @@
-//! An in-memory `Fs` that records every write, size change, sync, replace
-//! and removal, so a test can build the files a crash after any of them
-//! would leave behind: what was synced, plus some, all or none of what was
-//! not.
+//! An in-memory `Fs` that records every write, size change, sync, replace,
+//! removal, rename and directory sync, so a test can build the files a crash
+//! after any of them would leave behind: what was synced, plus some, all or
+//! none of what was not.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashSet};
@@ -35,9 +35,16 @@ enum Event {
     Remove {
         path: PathBuf,
     },
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    SyncDir {
+        dir: PathBuf,
+    },
 }
 
-/// What a crash does with each write not synced yet.
+/// What a crash does with each write, and each rename, not synced yet.
 #[derive(Clone, Copy, Debug)]
 pub enum Lost {
     /// Every write reached the disk, as when only the process dies.
@@ -55,6 +62,9 @@ struct Files {
     /// Every file removed since the first fs, as it was then. Crashes keep
     /// them, for `with_removed`.
     removed: BTreeMap<PathBuf, Vec<u8>>,
+    /// Renames, from and to, that no directory sync has made durable yet,
+    /// oldest first. A crash keeps the oldest few, as a journal would.
+    renamed: Vec<(PathBuf, PathBuf)>,
 }
 
 #[derive(Clone, Default)]
@@ -88,29 +98,44 @@ impl Files {
                 file.durable = file.current.clone();
                 file.unsynced.clear();
             }
+            // Like `OsFs`, both sync the directory.
             Event::Replace { path, bytes } => {
                 let file = self.files.entry(path.clone()).or_default();
                 file.current = bytes.clone();
                 file.durable = bytes.clone();
                 file.unsynced.clear();
+                self.sync_dir(path.parent());
             }
             Event::Remove { path } => {
                 if let Some(file) = self.files.remove(path) {
                     self.removed.insert(path.clone(), file.current);
                 }
+                self.sync_dir(path.parent());
             }
+            // Unsynced writes travel with the file and can still be lost.
+            Event::Rename { from, to } => {
+                let file = self.files.remove(from).expect("renamed a file");
+                self.files.insert(to.clone(), file);
+                self.renamed.push((from.clone(), to.clone()));
+            }
+            Event::SyncDir { dir } => self.sync_dir(Some(dir)),
         }
     }
 
+    fn sync_dir(&mut self, dir: Option<&Path>) {
+        self.renamed.retain(|(_, to)| to.parent() != dir);
+    }
+
     /// The files a crash would leave: each one's durable contents with the
-    /// writes since applied as `lost` says. A size change not synced is lost,
-    /// but a write that lands past the end makes the file longer.
+    /// writes since applied as `lost` says, as are the renames since. A size
+    /// change not synced is lost, but a write that lands past the end makes
+    /// the file longer.
     fn crash(&self, lost: Lost) -> Self {
         let mut rng = match lost {
             Lost::Some(seed) => seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
             _ => 1,
         };
-        let files = self
+        let mut files: BTreeMap<_, _> = self
             .files
             .iter()
             .map(|(path, file)| {
@@ -135,20 +160,31 @@ impl Files {
                 (path.clone(), file)
             })
             .collect();
+        let kept = match lost {
+            Lost::Nothing => self.renamed.len(),
+            Lost::Everything => 0,
+            Lost::Some(_) => next(&mut rng) as usize % (self.renamed.len() + 1),
+        };
+        for (from, to) in self.renamed[kept..].iter().rev() {
+            let file = files.remove(to).expect("a renamed file stays");
+            files.insert(from.clone(), file);
+        }
         Self {
             files,
             removed: self.removed.clone(),
+            renamed: Vec::new(),
         }
     }
 }
 
-/// The files as they were after some event, for `for_each_moment`.
-pub struct Moment<'a>(&'a Files);
+/// The files as they were after some event, for `for_each_moment`, and
+/// whether the fs recycles.
+pub struct Moment<'a>(&'a Files, bool);
 
 impl Moment<'_> {
     /// A new fs holding the files a crash at this moment would leave.
     pub fn crash(&self, lost: Lost) -> CrashFs {
-        CrashFs::from(self.0.crash(lost))
+        CrashFs::from(self.0.crash(lost), self.1)
     }
 }
 
@@ -160,6 +196,8 @@ struct Shared {
     state: Mutex<State>,
     /// How long each sync takes before what it covers is durable.
     sync_delay: Mutex<Duration>,
+    /// What `Fs::recycles` says. Fs copies made from this one keep it.
+    recycles: bool,
 }
 
 struct State {
@@ -173,10 +211,15 @@ struct State {
 
 impl CrashFs {
     pub fn new() -> Self {
-        Self::from(Files::default())
+        Self::from(Files::default(), false)
     }
 
-    fn from(files: Files) -> Self {
+    /// A new fs on which the log keeps segments it is done with as spares.
+    pub fn recycling() -> Self {
+        Self::from(Files::default(), true)
+    }
+
+    fn from(files: Files, recycles: bool) -> Self {
         Self(Arc::new(Shared {
             state: Mutex::new(State {
                 start: files.clone(),
@@ -185,6 +228,7 @@ impl CrashFs {
                 locked: HashSet::new(),
             }),
             sync_delay: Mutex::new(Duration::ZERO),
+            recycles,
         }))
     }
 
@@ -194,7 +238,8 @@ impl CrashFs {
         *self.0.sync_delay.lock() = delay;
     }
 
-    /// Writes, size changes, syncs, replaces and removals so far.
+    /// Writes, size changes, syncs, replaces, removals, renames and
+    /// directory syncs so far.
     pub fn num_events(&self) -> usize {
         self.0.state.lock().events.len()
     }
@@ -202,7 +247,7 @@ impl CrashFs {
     /// A new fs holding the files a crash right after the first `n` events
     /// would leave, recording from there.
     pub fn crash_after(&self, n: usize, lost: Lost) -> CrashFs {
-        Self::from(self.files_after(n).crash(lost))
+        Self::from(self.files_after(n).crash(lost), self.0.recycles)
     }
 
     fn files_after(&self, n: usize) -> Files {
@@ -221,10 +266,11 @@ impl CrashFs {
             let state = self.0.state.lock();
             (state.start.clone(), state.events.clone())
         };
-        f(0, Moment(&files));
+        let recycles = self.0.recycles;
+        f(0, Moment(&files, recycles));
         for (n, event) in events.iter().enumerate() {
             files.apply(event);
-            f(n + 1, Moment(&files));
+            f(n + 1, Moment(&files, recycles));
         }
     }
 
@@ -245,7 +291,7 @@ impl CrashFs {
                 unsynced: Vec::new(),
             });
         }
-        Self::from(files)
+        Self::from(files, self.0.recycles)
     }
 
     /// The paths of the files in `dir` now, in order.
@@ -339,6 +385,33 @@ impl Fs for CrashFs {
             .map(|path| path.file_name().expect("a file has a name").to_os_string());
         Ok(names.collect())
     }
+
+    fn recycles(&self) -> bool {
+        self.0.recycles
+    }
+
+    /// Two events, as `RecyclingFs` takes two steps: the rename, which a
+    /// crash may undo, then the directory sync that makes it durable.
+    /// Renaming over a file is refused, as a crash could not bring it back.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let exists = |path: &Path| self.0.state.lock().now.files.contains_key(path);
+        if !exists(from) || exists(to) {
+            return Err(io::Error::other(format!(
+                "cannot rename {} to {}",
+                from.display(),
+                to.display()
+            )));
+        }
+        self.record(Event::Rename {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        });
+        let dir = to.parent().unwrap_or(Path::new(""));
+        self.record(Event::SyncDir {
+            dir: dir.to_owned(),
+        });
+        Ok(())
+    }
 }
 
 struct Handle {
@@ -349,8 +422,8 @@ struct Handle {
 
 impl Handle {
     /// Runs `f` on what reads see of the file now. Fails once the file is
-    /// removed, where a real handle would go on, so that a test sees code
-    /// touch a file it removed.
+    /// removed or renamed, where a real handle would go on, so that a test
+    /// sees code touch a file it moved away.
     fn with_current<T>(&self, f: impl FnOnce(&[u8]) -> T) -> io::Result<T> {
         let state = self.fs.0.state.lock();
         match state.now.files.get(&self.path) {

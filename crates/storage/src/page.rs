@@ -17,7 +17,8 @@ pub const PAGE_SIZE: usize = 4096;
 /// which are never logged and never read after a restart.
 pub const TEMP_PAGE_BASE: PageId = 1 << 30;
 
-pub type PageData = Box<[u8; PAGE_SIZE]>;
+/// A page on its way to or from the db file.
+pub type PageData = Box<IoPage>;
 pub type PageReadGuard<'a> = RwLockReadGuard<'a, PageData>;
 pub type PageWriteGuard<'a> = RwLockWriteGuard<'a, PageData>;
 
@@ -30,6 +31,36 @@ pub struct PageBuf(pub [u8; PAGE_SIZE]);
 impl PageBuf {
     pub fn zeroed() -> Self {
         Self([0u8; PAGE_SIZE])
+    }
+}
+
+/// A page-sized buffer aligned to a page, as direct I/O needs of every
+/// buffer it reads into or writes from. Frames are not aligned this way: a
+/// lock in front of a page-aligned page would pad every frame to two pages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[repr(C, align(4096))]
+pub struct IoPage(pub [u8; PAGE_SIZE]);
+
+const _: () = assert!(align_of::<IoPage>() == PAGE_SIZE);
+
+impl IoPage {
+    pub fn zeroed() -> Box<Self> {
+        // SAFETY: all zeroes is a valid byte array.
+        unsafe { Box::<Self>::new_zeroed().assume_init() }
+    }
+}
+
+impl Deref for IoPage {
+    type Target = [u8; PAGE_SIZE];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for IoPage {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 
@@ -74,7 +105,7 @@ impl Page {
 
     pub fn with_id(page_id: PageId) -> Self {
         Self {
-            data: RwLock::new(Box::new([0u8; PAGE_SIZE])),
+            data: RwLock::new(IoPage::zeroed()),
             page_id,
             pin_count: AtomicUsize::new(0),
             is_dirty: AtomicBool::new(false),

@@ -1,9 +1,13 @@
 use crate::{
-    buffer::arc_replacer::{AccessType, ArcReplacer},
+    buffer::{
+        arc_replacer::{AccessType, ArcReplacer},
+        flusher::{COLD_WINDOW, FlushSignal, IN_FLIGHT},
+        lock_spinning,
+    },
     disk::{disk_manager::DiskManager, disk_scheduler::DiskScheduler},
     error::{Result, StorageError},
     page::{
-        PageBuf, TEMP_PAGE_BASE,
+        IoPage, PageBuf, PageData, TEMP_PAGE_BASE,
         page_guard::{PendingFlush, ReadPageGuard, TempPageGuard, WritePageGuard, flush_page},
         page_header::{set_page_lsn, verify_checksum},
     },
@@ -18,6 +22,7 @@ use common::hash::IntKeys;
 use common::{FrameId, INVALID_LSN, INVALID_PAGE_ID, Lsn, PageId};
 use parking_lot::{ArcRwLockReadGuard, ArcRwLockWriteGuard, Mutex, MutexGuard, RawRwLock, RwLock};
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     sync::{
         Arc,
@@ -88,6 +93,16 @@ impl FrameHeader {
     /// Increments the pin count and returns the new value.
     pub fn pin(&self) -> usize {
         self.pin_count.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Drops a pin unless it is the last one, which only `unpin` under the
+    /// buffer pool latch may drop. Returns whether it did.
+    pub(crate) fn unpin_unless_last(&self) -> bool {
+        self.pin_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                (c > 1).then(|| c - 1)
+            })
+            .is_ok()
     }
 
     /// Decrements the pin count and returns the new value, or `None` if the
@@ -168,6 +183,31 @@ pub(crate) struct BufferPoolManagerState {
 /// The buffer pool latch. Page guards hold a clone so they can unpin under it.
 pub(crate) type BpmLatch = Arc<Mutex<BufferPoolManagerState>>;
 
+/// What the pool has done since it opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    /// Frames taken from the replacer for another page.
+    pub evictions: u64,
+    /// Dirty victims a miss wrote back itself.
+    pub victim_writes: u64,
+    /// Pages the flusher wrote.
+    pub flusher_writes: u64,
+    /// Pages read from and written to the db file, by anyone.
+    pub disk_reads: u64,
+    pub disk_writes: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    evictions: AtomicU64,
+    victim_writes: AtomicU64,
+    flusher_writes: AtomicU64,
+}
+
+/// Evictable frames a miss looks through for a clean victim while the
+/// flusher runs.
+const CLEAN_VICTIM_SCAN: usize = 64;
+
 /// Caches disk pages in a fixed number of in-memory frames.
 ///
 /// Callers get pages through page guards, which keep the frame pinned and
@@ -201,6 +241,8 @@ pub struct BufferPoolManager {
     disk_manager: Arc<DiskManager>,
     log: Arc<Log>,
     checkpoints: Checkpoints,
+    flush_signal: FlushSignal,
+    counters: Counters,
 }
 
 impl BufferPoolManager {
@@ -234,6 +276,8 @@ impl BufferPoolManager {
             disk_manager,
             log: Arc::new(log),
             checkpoints: Checkpoints::default(),
+            flush_signal: FlushSignal::default(),
+            counters: Counters::default(),
         }
     }
 
@@ -259,6 +303,21 @@ impl BufferPoolManager {
 
     pub(crate) fn checkpoints(&self) -> &Checkpoints {
         &self.checkpoints
+    }
+
+    pub(crate) fn flush_signal(&self) -> &FlushSignal {
+        &self.flush_signal
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        let count = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        PoolStats {
+            evictions: count(&self.counters.evictions),
+            victim_writes: count(&self.counters.victim_writes),
+            flusher_writes: count(&self.counters.flusher_writes),
+            disk_reads: self.disk_manager.num_reads() as u64,
+            disk_writes: self.disk_manager.num_writes() as u64,
+        }
     }
 
     /// The page id `new_page` hands out next.
@@ -487,7 +546,7 @@ impl BufferPoolManager {
         let batch_size = (self.num_frames / 8).clamp(1, 64);
         let mut busy = Vec::new();
         for batch in page_ids.chunks(batch_size) {
-            busy.extend(self.flush_batch(batch)?);
+            self.flush_batch(batch, true, &mut busy)?;
         }
         for page_id in busy {
             self.flush_page(page_id)?;
@@ -497,9 +556,16 @@ impl BufferPoolManager {
 
     /// Writes the dirty pages among `page_ids` at once. Each page's read latch
     /// is held until its write is done, so only latches that are free are
-    /// taken: waiting for one while holding others could deadlock. Returns the
-    /// pages whose latch a writer held, for the caller to flush one at a time.
-    fn flush_batch(&self, page_ids: &[PageId]) -> Result<Vec<PageId>> {
+    /// taken: waiting for one while holding others could deadlock. Adds the
+    /// pages whose latch a writer held to `busy`, for the caller to flush one
+    /// at a time, and returns how many pages it wrote. The writes queue in the
+    /// `background` if asked.
+    fn flush_batch(
+        &self,
+        page_ids: &[PageId],
+        background: bool,
+        busy: &mut Vec<PageId>,
+    ) -> Result<usize> {
         let frames: Vec<_> = {
             let state = self.latch.lock();
             page_ids
@@ -507,7 +573,6 @@ impl BufferPoolManager {
                 .filter_map(|&page_id| Some((page_id, self.pin_for_flush(&state, page_id)?)))
                 .collect()
         };
-        let mut busy = Vec::new();
         let mut writes = Vec::new();
         let mut queued = Ok(());
         for (page_id, frame) in frames {
@@ -522,18 +587,42 @@ impl BufferPoolManager {
             };
             // Skips a page whose load failed (see `checked_read_page`).
             if frame.page_id() == Some(page_id) && queued.is_ok() {
-                match guard.start_flush(&self.disk_scheduler, &self.log) {
+                match guard.start_flush(&self.disk_scheduler, &self.log, background) {
                     Ok(write) => writes.extend(write),
                     Err(e) => queued = Err(e),
                 }
             }
         }
+        let written = writes.len();
         // Waits on every write, even after one fails.
         writes
             .into_iter()
             .map(PendingFlush::wait)
             .fold(queued, Result::and)?;
-        Ok(busy)
+        Ok(written)
+    }
+
+    /// Writes the dirty pages among the `COLD_WINDOW` frames the replacer
+    /// would evict next, `IN_FLIGHT` at a time, skipping any in use. Their
+    /// place in the replacer does not change. `cold` is scratch space.
+    pub(crate) fn flush_cold_end(&self, cold: &mut Vec<FrameId>) -> Result<()> {
+        cold.clear();
+        self.replacer.coldest(COLD_WINDOW, cold);
+        let dirty: Vec<PageId> = cold
+            .iter()
+            .map(|&frame_id| self.frame(frame_id))
+            .filter(|frame| frame.is_dirty())
+            .filter_map(|frame| frame.page_id())
+            .collect();
+        let mut busy = Vec::new();
+        for batch in dirty.chunks(IN_FLIGHT) {
+            // Not in the background: each write saves a miss from making it.
+            let written = self.flush_batch(batch, false, &mut busy)?;
+            self.counters
+                .flusher_writes
+                .fetch_add(written as u64, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Pins the page's frame for a flush, or returns `None` if the page is not
@@ -583,7 +672,7 @@ impl BufferPoolManager {
             return Err(StorageError::InvalidPageId(page_id));
         }
         loop {
-            let mut state = self.latch.lock();
+            let mut state = lock_spinning(&self.latch);
 
             if let Some(&frame_id) = state.page_table.get(&page_id) {
                 let frame = self.frame(frame_id);
@@ -596,19 +685,31 @@ impl BufferPoolManager {
                 state.page_table.remove(&page_id);
             }
 
-            let Some(frame_id) = state
-                .free_frames
-                .pop_front()
-                .or_else(|| self.replacer.evict())
-            else {
+            let Some(frame_id) = state.free_frames.pop_front().or_else(|| self.evict()) else {
                 return Err(StorageError::NoFreeFrame);
             };
             if self.frame(frame_id).is_dirty() {
+                self.flush_signal.wake();
                 self.write_back_victim(frame_id, state)?;
                 continue;
             }
             return self.load_page(page_id, frame_id, access_type, load, state);
         }
+    }
+
+    /// Takes a frame from the replacer: a clean one if the flusher runs and
+    /// one is near the cold end.
+    fn evict(&self) -> Option<FrameId> {
+        let victim = if self.flush_signal.is_running() {
+            self.replacer
+                .evict_preferring(CLEAN_VICTIM_SCAN, |f| !self.frame(f).is_dirty())
+        } else {
+            self.replacer.evict()
+        };
+        if victim.is_some() {
+            self.counters.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        victim
     }
 
     /// Writes an evicted dirty frame to disk with only its frame latch held.
@@ -629,7 +730,10 @@ impl BufferPoolManager {
         // waiting here could deadlock with a thread that holds this one and
         // wants them. A page in use is a poor victim anyway.
         let written = match frame.try_get_data() {
-            Some(data) => flush_page(page_id, frame, &data, &self.disk_scheduler, &self.log),
+            Some(data) => {
+                self.counters.victim_writes.fetch_add(1, Ordering::Relaxed);
+                flush_page(page_id, frame, &data, &self.disk_scheduler, &self.log)
+            }
             None => Ok(()),
         };
 
@@ -652,6 +756,29 @@ impl BufferPoolManager {
             self.replacer.set_evictable(frame_id, unused);
         }
         written
+    }
+
+    /// Reads the page from disk into `data`, which is left as it was unless
+    /// the read succeeds.
+    fn read_into(&self, page_id: PageId, data: &mut PageBuf) -> Result<()> {
+        // With a ring, the calling thread reads: no write or delete of the
+        // page can be running, as each needs it in a frame or gone for good,
+        // and handing the read to another thread costs two thread switches.
+        if self.disk_scheduler.has_ring() {
+            thread_local! {
+                static BOUNCE: RefCell<PageData> = RefCell::new(IoPage::zeroed());
+            }
+            return BOUNCE.with_borrow_mut(|bounce| {
+                self.disk_manager.read_page(page_id, bounce)?;
+                verify_checksum(page_id, bounce)?;
+                data.0 = bounce.0;
+                Ok(())
+            });
+        }
+        let bytes = self.disk_scheduler.read_page(page_id).wait()?;
+        verify_checksum(page_id, &bytes)?;
+        data.0 = bytes.0;
+        Ok(())
     }
 
     /// Puts `page_id` in a clean, unpinned frame and reads it from disk.
@@ -685,14 +812,8 @@ impl BufferPoolManager {
             drop(data);
             return Ok(frame);
         }
-        let read = self
-            .disk_scheduler
-            .read_page(page_id)
-            .wait()
-            .and_then(|bytes| verify_checksum(page_id, &bytes).map(|()| bytes));
-        let err = match read {
-            Ok(bytes) => {
-                data.0 = *bytes;
+        let err = match self.read_into(page_id, &mut data) {
+            Ok(()) => {
                 drop(data);
                 return Ok(frame);
             }
@@ -730,8 +851,8 @@ mod tests {
     use super::*;
     use crate::disk::disk_scheduler::DEFAULT_NUM_WORKERS;
     use crate::disk::fs::OsFs;
-    use crate::page::PAGE_SIZE;
     use crate::page::page_header::PageHeader;
+    use crate::page::{IoPage, PAGE_SIZE};
     use crate::test_util::{stall_io, within_timeout};
     use crate::wal::SEGMENT_SIZE;
     use std::thread;
@@ -935,7 +1056,7 @@ mod tests {
         assert!(bpm.flush_page(pid).unwrap());
         assert_eq!(dm.num_writes(), 1);
 
-        let mut buf = [0u8; PAGE_SIZE];
+        let mut buf = IoPage::zeroed();
         dm.read_page(pid, &mut buf).unwrap();
         assert_eq!(&buf[AT..][..4], b"data");
     }
@@ -979,7 +1100,7 @@ mod tests {
         write_bytes(&bpm, pid, b"data");
         bpm.flush_page(pid).unwrap();
 
-        let mut buf = [0u8; PAGE_SIZE];
+        let mut buf = IoPage::zeroed();
         dm.read_page(pid, &mut buf).unwrap();
         verify_checksum(pid, &buf).unwrap();
         buf[PAGE_SIZE - 1] ^= 1;
@@ -1007,7 +1128,7 @@ mod tests {
         bpm.flush_all_pages().unwrap();
         assert_eq!(dm.num_writes(), 3);
 
-        let mut buf = [0u8; PAGE_SIZE];
+        let mut buf = IoPage::zeroed();
         for &pid in &pids {
             dm.read_page(pid, &mut buf).unwrap();
             assert_eq!(&buf[AT..][..4], [pid as u8 + 1; 4]);
@@ -1043,7 +1164,7 @@ mod tests {
         flusher.join().unwrap();
 
         assert_eq!(dm.num_writes(), pids.len());
-        let mut buf = [0u8; PAGE_SIZE];
+        let mut buf = IoPage::zeroed();
         for &pid in &pids {
             dm.read_page(pid, &mut buf).unwrap();
             assert_eq!(&buf[AT..][..4], [pid as u8 + 1; 4]);
@@ -1077,7 +1198,7 @@ mod tests {
         flusher.join().unwrap();
 
         assert_eq!(dm.num_writes(), 2);
-        let mut buf = [0u8; PAGE_SIZE];
+        let mut buf = IoPage::zeroed();
         dm.read_page(busy, &mut buf).unwrap();
         assert_eq!(&buf[AT..][..4], b"busy");
         assert!(!bpm.read_page(busy, AccessType::Unknown).is_dirty());
@@ -1163,7 +1284,7 @@ mod tests {
         let (dir, dm, bpm) = setup(2);
         drop(dm);
         let (pid, dm, bpm) = page_on_disk(&dir, bpm, b"data");
-        let mut buf = [0u8; PAGE_SIZE];
+        let mut buf = IoPage::zeroed();
         dm.read_page(pid, &mut buf).unwrap();
         buf[PAGE_SIZE - 1] ^= 1;
         dm.write_page(pid, &buf).unwrap();
@@ -1228,10 +1349,12 @@ mod tests {
         // The victim's first write waits for `first`, its second for `second`.
         let (first, first_rx) = std::sync::mpsc::channel::<()>();
         let (second, second_rx) = std::sync::mpsc::channel::<()>();
+        let (gated, gated_rx) = std::sync::mpsc::channel::<()>();
         let gates = Mutex::new(vec![second_rx, first_rx]);
         dm.set_before_io(move |page_id| {
             let gate = (page_id == victim).then(|| gates.lock().pop()).flatten();
             if let Some(gate) = gate {
+                let _ = gated.send(());
                 let _ = gate.recv();
             }
         });
@@ -1239,8 +1362,10 @@ mod tests {
             let bpm = Arc::clone(&bpm);
             thread::spawn(move || bpm.checked_read_page(wanted, AccessType::Unknown).map(drop))
         };
-        let other = Arc::clone(&bpm);
-        within_timeout(move || wait_for_pins(&other, victim, 1));
+        // The flush's write must queue behind the loader's, not race it.
+        gated_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         let flusher = {
             let bpm = Arc::clone(&bpm);
             thread::spawn(move || bpm.flush_page(victim).unwrap())

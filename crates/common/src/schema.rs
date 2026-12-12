@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::tuple;
 use crate::value::DataType;
 
@@ -27,10 +29,12 @@ impl Column {
 /// The schema also holds where each column's fixed-width slot sits in an
 /// encoded tuple (see [`crate::tuple`]), so one column can be read without
 /// walking the ones before it.
+///
+/// Clones share the columns: every statement's plan clones its schemas.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Schema {
-    columns: Vec<Column>,
-    fixed_offsets: Vec<usize>,
+    columns: Arc<[Column]>,
+    fixed_offsets: Arc<[usize]>,
     /// Length of the null bitmap and fixed-width slots together; the
     /// variable-length data of a tuple starts here.
     fixed_len: usize,
@@ -45,8 +49,8 @@ impl Schema {
             fixed_len += tuple::fixed_width(column.data_type);
         }
         Self {
-            columns,
-            fixed_offsets,
+            columns: columns.into(),
+            fixed_offsets: fixed_offsets.into(),
             fixed_len,
         }
     }

@@ -19,10 +19,10 @@ use storage::Storage;
 use storage::buffer::arc_replacer::AccessType;
 use storage::buffer::buffer_pool_manager::BufferPoolManager;
 use storage::disk::disk_manager::DiskManager;
-use storage::page::PAGE_SIZE;
 use storage::page::btree_leaf_page::BtreeLeafPage;
 use storage::page::btree_page::BytewiseComparator;
 use storage::page::page_header::{PageHeader, page_lsn, verify_checksum};
+use storage::page::{IoPage, PAGE_SIZE};
 use storage::table::table_page::{TablePage, TupleMeta};
 use storage::wal::checkpoint;
 use storage::wal::log::{FIRST_LSN, Log};
@@ -873,7 +873,7 @@ fn a_freed_slot_is_not_reused_while_the_saved_directory_maps_it() {
     // The `.meta` on disk is the checkpoint's, which still maps the freed
     // page to its slot: that slot must still hold the freed page.
     let dm = DiskManager::open(Arc::new(image.crash_now()), DB).unwrap();
-    let mut data = [0; PAGE_SIZE];
+    let mut data = IoPage::zeroed();
     dm.read_page(freed, &mut data).unwrap();
     assert_eq!(&data[AT..][..10], b"freed page");
     drop(dm);

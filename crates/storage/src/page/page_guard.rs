@@ -10,11 +10,12 @@ use crate::{
         buffer_pool_manager::{
             BpmLatch, BufferPoolManagerState, FrameHeader, FrameReadLatch, FrameWriteLatch,
         },
+        lock_spinning,
     },
     disk::disk_scheduler::{DiskFuture, DiskScheduler},
     error::Result,
     page::{
-        PAGE_SIZE, PageBuf,
+        IoPage, PAGE_SIZE, PageBuf,
         page_header::{page_lsn, stamp_checksum},
     },
     wal::log::Log,
@@ -113,13 +114,22 @@ impl ReadPageGuard {
     }
 
     /// Like `flush`, but only queues the write, so many pages can be written
-    /// at once. Returns `None` if the page is clean.
+    /// at once, in the background if `background` (see `DiskScheduler`).
+    /// Returns `None` if the page is clean.
     pub(crate) fn start_flush(
         self,
         disk_scheduler: &DiskScheduler,
         log: &Log,
+        background: bool,
     ) -> Result<Option<PendingFlush>> {
-        let write = queue_write(self.page_id, &self.frame, self.buf(), disk_scheduler, log)?;
+        let write = queue_write(
+            self.page_id,
+            &self.frame,
+            self.buf(),
+            disk_scheduler,
+            log,
+            background,
+        )?;
         Ok(write.map(|write| PendingFlush { guard: self, write }))
     }
 
@@ -286,9 +296,10 @@ fn cast_error<T>() -> String {
     )
 }
 
-/// Drops one pin. Done under the buffer pool latch so that "pin count hit 0"
-/// and "mark evictable" happen together: otherwise another thread could pin
-/// the frame in between and we would mark a pinned frame evictable.
+/// Drops one pin. The last is dropped under the buffer pool latch so that
+/// "pin count hit 0" and "mark evictable" happen together: otherwise another
+/// thread could pin the frame in between and we would mark a pinned frame
+/// evictable. Any other changes nothing but the count, and needs no latch.
 ///
 /// Called after the frame latch is released, so this never holds the frame
 /// latch while waiting for the buffer pool latch.
@@ -297,7 +308,10 @@ fn unpin_frame(
     replacer: &ArcReplacer,
     bpm_latch: &Mutex<BufferPoolManagerState>,
 ) {
-    let _bpm = bpm_latch.lock();
+    if frame.unpin_unless_last() {
+        return;
+    }
+    let _bpm = lock_spinning(bpm_latch);
     if frame.unpin() == Some(0) {
         replacer.set_evictable(frame.frame_id(), true);
     }
@@ -313,7 +327,7 @@ pub(crate) fn flush_page(
     disk_scheduler: &DiskScheduler,
     log: &Log,
 ) -> Result<()> {
-    if let Some(write) = queue_write(page_id, frame, data, disk_scheduler, log)? {
+    if let Some(write) = queue_write(page_id, frame, data, disk_scheduler, log, false)? {
         write.wait()?;
         frame.mark_clean();
     }
@@ -322,21 +336,28 @@ pub(crate) fn flush_page(
 
 /// Queues a write of the page if it is dirty, once the log is durable up to
 /// the page's LSN. The caller marks it clean once the write is done, holding
-/// the latch until then (see `flush_page`).
+/// the latch until then (see `flush_page`). A `background` write can be
+/// overtaken by any request for the page, which the latch rules out but for
+/// another write of these bytes.
 fn queue_write(
     page_id: PageId,
     frame: &FrameHeader,
     data: &PageBuf,
     disk_scheduler: &DiskScheduler,
     log: &Log,
+    background: bool,
 ) -> Result<Option<DiskFuture<()>>> {
     if !frame.is_dirty() {
         return Ok(None);
     }
     log.flush_to(page_lsn(data))?;
-    let mut data = Box::new(data.0);
+    let mut data = Box::new(IoPage(data.0));
     stamp_checksum(page_id, &mut data);
-    Ok(Some(disk_scheduler.write_page(page_id, data)))
+    Ok(Some(if background {
+        disk_scheduler.write_page_in_background(page_id, data)
+    } else {
+        disk_scheduler.write_page(page_id, data)
+    }))
 }
 
 #[cfg(test)]

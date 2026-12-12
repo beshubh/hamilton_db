@@ -7,12 +7,20 @@ use std::io::{self, Write};
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Opens, reads and replaces files. `OsFs` is the real file system.
 pub trait Fs: Send + Sync {
     /// Opens `path` for reading and writing, creating it empty if there is
     /// no such file.
     fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>>;
+
+    /// `open` for a file read and written only in whole pages, at offsets
+    /// that are multiples of a page, from `IoPage`s. The file system may
+    /// then bypass its cache.
+    fn open_pages(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        self.open(path)
+    }
 
     /// The contents of `path`, or `None` if there is no such file.
     fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>>;
@@ -27,6 +35,58 @@ pub trait Fs: Send + Sync {
 
     /// The names of the files in `dir`, the current directory if empty.
     fn list(&self, dir: &Path) -> io::Result<Vec<OsString>>;
+
+    /// Whether a file that is done with is worth keeping for `reuse` rather
+    /// than removed. Overwriting a file's blocks costs a sync far less than
+    /// writing new ones, which also changes the file system's records.
+    fn recycles(&self) -> bool {
+        false
+    }
+
+    /// Renames `from` to `to` in one durable step. Only called if
+    /// `recycles`.
+    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// `inner`, keeping log segments that are done with to be written over.
+pub struct RecyclingFs(pub Arc<dyn Fs>);
+
+impl Fs for RecyclingFs {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        self.0.open(path)
+    }
+
+    fn open_pages(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        self.0.open_pages(path)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        self.0.read(path)
+    }
+
+    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.0.replace(path, bytes)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.0.remove(path)
+    }
+
+    fn list(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+        self.0.list(dir)
+    }
+
+    fn recycles(&self) -> bool {
+        true
+    }
+
+    /// `from` and `to` are in the same directory.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)?;
+        sync_parent_dir(to)
+    }
 }
 
 /// A file opened by an `Fs`, read and written at offsets.
@@ -47,6 +107,12 @@ pub trait FsFile: Send + Sync {
     /// Locks the file for this handle until it is closed. Returns `false`
     /// if another handle holds the lock.
     fn try_lock(&self) -> io::Result<bool>;
+
+    /// The descriptor to read and write through an io_uring, if the file was
+    /// opened for that.
+    fn ring_fd(&self) -> Option<i32> {
+        None
+    }
 }
 
 /// The operating system's file system.
@@ -54,17 +120,7 @@ pub struct OsFs;
 
 impl Fs for OsFs {
     fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
-        let existed = path.try_exists()?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        if !existed {
-            sync_parent_dir(path)?;
-        }
-        Ok(Box::new(OsFile(file)))
+        open_os_file(path, false, false)
     }
 
     fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -106,7 +162,98 @@ impl Fs for OsFs {
     }
 }
 
-struct OsFile(File);
+/// `OsFs`, but the db file's pages go straight between our buffers and the
+/// disk, without the kernel's page cache (`O_DIRECT` on Linux, `F_NOCACHE`
+/// on macOS): the buffer pool decides when pages are written, and pages
+/// are not cached twice. Nothing reaches the disk's own cache any sooner,
+/// so checkpoints still sync.
+pub struct DirectOsFs;
+
+impl Fs for DirectOsFs {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        OsFs.open(path)
+    }
+
+    fn open_pages(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        open_os_file(path, true, false)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        OsFs.read(path)
+    }
+
+    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        OsFs.replace(path, bytes)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        OsFs.remove(path)
+    }
+
+    fn list(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+        OsFs.list(dir)
+    }
+}
+
+/// `OsFs`, or `DirectOsFs` if `direct`, with the db file's pages written
+/// through an io_uring on Linux.
+pub struct IoUringFs {
+    pub direct: bool,
+}
+
+impl Fs for IoUringFs {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        OsFs.open(path)
+    }
+
+    fn open_pages(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        open_os_file(path, self.direct, true)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        OsFs.read(path)
+    }
+
+    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        OsFs.replace(path, bytes)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        OsFs.remove(path)
+    }
+
+    fn list(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+        OsFs.list(dir)
+    }
+}
+
+fn open_os_file(path: &Path, direct: bool, ring: bool) -> io::Result<Box<dyn FsFile>> {
+    let existed = path.try_exists()?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(target_os = "linux")]
+    if direct {
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_DIRECT);
+    }
+    let file = options.open(path)?;
+    #[cfg(target_os = "macos")]
+    if direct {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `fcntl` on a descriptor we own, with an integer argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = direct;
+    if !existed {
+        sync_parent_dir(path)?;
+    }
+    Ok(Box::new(OsFile(file, ring)))
+}
+
+/// The file, and whether it may go through an io_uring.
+struct OsFile(File, bool);
 
 impl FsFile for OsFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -135,6 +282,11 @@ impl FsFile for OsFile {
             Err(TryLockError::WouldBlock) => Ok(false),
             Err(TryLockError::Error(e)) => Err(e),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ring_fd(&self) -> Option<i32> {
+        self.1.then(|| std::os::fd::AsRawFd::as_raw_fd(&self.0))
     }
 }
 
