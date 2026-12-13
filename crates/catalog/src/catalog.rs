@@ -1038,11 +1038,10 @@ impl Catalog {
     /// never deleted. Holds a page's tuples or `batch` entries at a time.
     /// For opening the database, before any transaction begins.
     pub fn sweep(&self, tm: &TransactionManager, batch: usize) -> Result<Swept> {
-        debug_assert_eq!(tm.watermark(), tm.next_tid(), "a transaction is running");
-        let mut swept = Swept::default();
-        for heap in self.system.heaps() {
-            swept.tuples += tm.sweep_heap(heap)?;
-        }
+        let mut swept = Swept {
+            tuples: self.sweep_system(tm)?,
+            entries: 0,
+        };
         for table in self.tables() {
             swept.tuples += tm.sweep_heap(&table.heap)?;
             let primary_key = self.primary_key_index(table.oid);
@@ -1056,6 +1055,23 @@ impl Catalog {
             }
         }
         Ok(swept)
+    }
+
+    /// Collects the dead rows of the system tables, and returns how many.
+    ///
+    /// DDL writes its catalog rows outside its transaction's write set
+    /// (`Transaction::undoable`), so nothing queues the rows a drop deletes
+    /// or an abort leaves deleted: a sweep is all that ever finds them.
+    /// This is therefore the part of `sweep` a clean shutdown owes the next
+    /// open, and it costs the schema's pages, not the database's. No
+    /// transaction may be running.
+    pub fn sweep_system(&self, tm: &TransactionManager) -> Result<usize> {
+        debug_assert_eq!(tm.watermark(), tm.next_tid(), "a transaction is running");
+        let mut tuples = 0;
+        for heap in self.system.heaps() {
+            tuples += tm.sweep_heap(heap)?;
+        }
+        Ok(tuples)
     }
 
     /// Writes each sequence's row as the last value it handed out, so the

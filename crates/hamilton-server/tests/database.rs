@@ -272,9 +272,115 @@ fn opening_collects_the_garbage_a_crash_left() {
     }
 
     let db = Database::open(&path).unwrap();
+    assert_eq!(db.swept().map(|swept| swept.tuples), Some(2));
     assert_eq!(deleted_tuples(db.catalog(), "t"), 0);
     assert_eq!(
         rows(&mut db.session(), "SELECT id FROM t ORDER BY id"),
         [[Value::Int(1)], [Value::Int(2)]]
     );
+}
+
+/// A table of four rows, two of them deleted while an older block kept
+/// garbage collection off them, which a clean close must collect itself.
+fn with_garbage(db: &Database) {
+    let (s, older) = (&mut db.session(), &mut db.session());
+    run(s, "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(8))").unwrap();
+    run(
+        s,
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+    )
+    .unwrap();
+    run(older, "BEGIN").unwrap();
+    run(s, "DELETE FROM t WHERE id > 2").unwrap();
+    assert_eq!(
+        deleted_tuples(db.catalog(), "t"),
+        2,
+        "the older block holds the rows"
+    );
+}
+
+/// The rows a DELETE left are collected by the close that follows it, so
+/// the next open has nothing to sweep and skips the sweep.
+#[test]
+fn a_clean_close_leaves_the_next_open_nothing_to_sweep() {
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir);
+    with_garbage(&db);
+    db.close().unwrap();
+
+    let db = open(&dir);
+    assert_eq!(db.swept(), None, "swept after a clean close");
+    assert_eq!(deleted_tuples(db.catalog(), "t"), 0, "the close left rows");
+    assert_eq!(
+        rows(&mut db.session(), "SELECT id FROM t ORDER BY id"),
+        [[Value::Int(1)], [Value::Int(2)]]
+    );
+}
+
+/// The open after a clean close takes the marker, so the crash that
+/// follows that open leaves none: the sweep is back.
+#[test]
+fn a_crash_after_a_clean_close_sweeps_again() {
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir);
+    db.session()
+        .execute("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(8))", drop)
+        .unwrap();
+    db.close().unwrap();
+
+    let db = open(&dir);
+    assert_eq!(db.swept(), None, "swept after a clean close");
+    let (s, older) = (&mut db.session(), &mut db.session());
+    run(s, "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
+    run(older, "BEGIN").unwrap();
+    run(s, "DELETE FROM t WHERE id > 1").unwrap();
+    let copy = crash_copy(&dir);
+
+    let db = Database::open(copy.path().join("test.db")).unwrap();
+    assert_eq!(
+        db.swept().map(|swept| swept.tuples),
+        Some(2),
+        "did not sweep"
+    );
+    assert_eq!(deleted_tuples(db.catalog(), "t"), 0);
+    assert_eq!(
+        rows(&mut db.session(), "SELECT id FROM t ORDER BY id"),
+        [[Value::Int(1)]]
+    );
+}
+
+/// Opening takes the marker before anything can be written, so a crash at
+/// any point of a run sweeps at the next open, even one that wrote nothing
+/// and had nothing to sweep itself.
+#[test]
+fn a_crash_right_after_opening_sweeps_at_the_next_open() {
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir);
+    with_garbage(&db);
+    db.close().unwrap();
+
+    let db = open(&dir);
+    assert_eq!(db.swept(), None, "swept after a clean close");
+    let copy = crash_copy(&dir);
+    drop(db);
+
+    let db = Database::open(copy.path().join("test.db")).unwrap();
+    assert!(db.swept().is_some(), "skipped the sweep after a crash");
+}
+
+/// Dropping the database writes nothing, as a crash would not.
+#[test]
+fn a_database_dropped_without_closing_leaves_the_sweep_to_the_next_open() {
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir);
+    with_garbage(&db);
+    drop(db);
+
+    let db = open(&dir);
+    assert_eq!(
+        db.swept().map(|swept| swept.tuples),
+        Some(2),
+        "did not sweep"
+    );
+    assert_eq!(deleted_tuples(db.catalog(), "t"), 0);
 }
