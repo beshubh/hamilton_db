@@ -16,7 +16,7 @@ A database named `app` is four kinds of file:
 |---|---|
 | `app.db` | The pages: table pages, B+ tree pages, the catalog. Written lazily, in any order. |
 | `app.log.00000001`, `app.log.00000002`, ... | The log, split into 64 MiB segments. Appended in order, and synced at commit. |
-| `app.meta` | The last checkpoint (ARIES's "master record") and the page directory. Replaced with one atomic rename. |
+| `app.meta` | The last checkpoint (ARIES's "master record"), the page directory and [the sweep state](#where-it-looks). Replaced with one atomic rename. |
 | `app.clean` | Empty, and there only between a shutdown that left no garbage and the next open, which removes it. See [the startup sweep](#skipping-it-after-a-clean-shutdown). |
 
 The rule that makes the rest work is that **a page is written to `app.db` only after every log record that changed it is synced to the log.** The log is therefore always at least as new as the pages, and recovery can rebuild any page from it.
@@ -228,7 +228,7 @@ A checkpoint:
 1. writes the pages first changed before the previous checkpoint;
 2. briefly holds off log appends, then reads the log's end (`start_lsn`), copies the active transaction table, and collects the dirty pages with their `rec_lsn`;
 3. syncs the log and `app.db`;
-4. writes `app.meta.tmp` with the checkpoint (`start_lsn`, `redo_lsn` = oldest `rec_lsn`, the dirty pages, the active transactions, the next Tid and the next page id) and the page directory, then renames it over `app.meta`;
+4. writes `app.meta.tmp` with the checkpoint (`start_lsn`, `redo_lsn` = oldest `rec_lsn`, the dirty pages, the active transactions, the next Tid and the next page id), the page directory and [the sweep state](#where-it-looks), then renames it over `app.meta`;
 5. deletes every log segment that recovery from this checkpoint will never read. That means everything before the oldest of `redo_lsn`, `start_lsn` and the first record of each active transaction.
 
 The log has no checkpoint records. `app.meta` is the checkpoint, and the rename publishes it atomically. A transaction left open keeps every log segment since its first record.
@@ -292,9 +292,30 @@ Recovery ends with a sharp checkpoint. It then checks that no page is dirty and 
 
 ## The startup sweep
 
-Garbage collection keeps its to-do list in memory, so a crash loses it. Some garbage never joins that list at all: rows that undo left deleted at `ts 0`, and the catalog rows a DDL statement deletes or an undone CREATE leaves deleted, which it writes outside its transaction's write set (`Transaction::undoable`). So an open that follows a crash runs `Catalog::sweep` after recovery and before the server accepts connections. It scans every heap and index, and removes dead rows and unneeded index entries with garbage collection's own code (see [Index management](index-management.md)).
+Garbage collection keeps its to-do list in memory, so a crash loses it. Some garbage never joins that list at all: rows that undo left deleted at `ts 0`, and the catalog rows a DDL statement deletes or an undone CREATE leaves deleted, which it writes outside its transaction's write set (`Transaction::undoable`). So an open that follows a crash runs `Catalog::sweep` after recovery and before the server accepts connections. It removes dead rows and unneeded index entries with garbage collection's own code (see [Index management](index-management.md)).
 
-It runs after recovery, not during it, because deciding whether an index entry is still needed requires decoding the row's key, and that needs the catalog's schema. Its changes are `System` records, and each leaves a valid state on its own, so a crash mid-sweep just means the next open sweeps again. It works in fixed batches, so its memory does not grow with the amount of garbage. It reads the whole database, so startup time grows with its size: about 330 ms for 300k rows, and far longer than a restart should take once the database is tens of gigabytes. The one pass that costs the most is the index pass, which reads the row behind every entry.
+It runs after recovery, not during it, because deciding whether an index entry is still needed requires decoding the row's key, and that needs the catalog's schema. Its changes are `System` records, and each leaves a valid state on its own, so a crash mid-sweep just means the next open sweeps again. It works in fixed batches, so its memory does not grow with the amount of garbage.
+
+### Where it looks
+
+The sweep does not read the database. It reads the **sweep state**, which the database keeps while it runs and every checkpoint saves ([`sweep.rs`](../../crates/storage/src/sweep.rs)), and which says where garbage can be. It holds two things:
+
+| Kept | Set by | Cleared by |
+|---|---|---|
+| **Flagged pages:** table pages that may hold a deleted tuple no reclaim has taken yet | the mtr that leaves the tuple deleted (`MtrPage::apply`), and redo, from the page it has just rebuilt | the reclaim that leaves the page holding no deleted tuple, after its record is logged, under a page latch; and a free of the page |
+| **Retired entries:** index entries that are retired and still in their tree, as the tree's header page, the key and the locator | `Transaction::retire_entry` and an index build, as they retire them, in memory and in a `Retired` record | the removal of the entry from the tree |
+
+The sweep reclaims the tuples of the flagged pages and checks the retired entries. A flagged page needs no table behind it, because a reclaim is a change to the tuple's own page; an entry names its tree, which the catalog maps back to its index and table.
+
+**Why nothing escapes it.** A flag is set early and cleared late, and only a checkpoint saves it, so a flag cleared in memory after the last checkpoint reads as set again after a crash, and the reclaim that cleared it is redone only if it was durable. The reclaim's record must be appended before its flag comes off: a checkpoint that saves the cleared flag then also syncs the reclaim. Cleared first, a checkpoint could save the page unflagged and a crash then lose the reclaim, leaving a deleted tuple no sweep visits.
+
+An entry no live version needs is one that some write retired. Every retirement is recorded in memory the moment the write retires it, before its transaction even ends, so a checkpoint while the transaction runs saves it too; and garbage collection **keeping** an entry does not take it off the list, because what keeps an entry is an older version, which the next crash loses. The entries retired since the last checkpoint need a second place to live, since no page holds the old key of a version an update replaced in place, and an index build retires entries without writing a heap row at all. So the writer logs them as it retires them, in a `Retired` record, which the `Commit` that follows makes durable: a committed transaction's retirements are in the log, and an uncommitted one's are no garbage, because undo puts back the versions that needed them. Recovery reads those records back as it redoes, from `redo_lsn`, which is at or before the checkpoint that saved the state. A retirement is therefore in the saved state, or in the log after it, or in both.
+
+Each part of the state has a cap; past it the checkpoint saves nothing but "sweep everything".
+
+**Falling back.** `Catalog::sweep_all` is the old sweep, reading every page of every heap and every entry of every index. The open uses it when the saved state cannot be trusted to name all the garbage: a checkpoint whose sweep state is missing or does not read back, a database that has never been checkpointed holds no page of ours anyway, and a state that grew past its cap was saved as the flag alone. A sweep that honours the flag clears it, so one open pays for it.
+
+Startup therefore costs the garbage, not the database. `swept 12 of the database's 2097153 pages and 48 retired index entries` is the line to look for.
 
 ### Skipping it after a clean shutdown
 
@@ -302,12 +323,12 @@ A shutdown that collects all the garbage itself leaves the next open nothing to 
 
 1. drains the queue (`TransactionManager::drain_garbage`). Every session is gone, so no transaction is running, the watermark stands at the next Tid, and one pass collects everything queued. The pass is bounded by what the queue holds, which is what accumulated since the last pass, not by the size of the database;
 2. sweeps the system tables (`Catalog::sweep_system`), the one place garbage never reaches the queue. That costs the schema's pages, not the data's;
-3. takes the sharp checkpoint, as before;
+3. empties the sweep state, which is what the marker promises, and takes the sharp checkpoint, as before, so the state it saves holds nothing;
 4. creates `app.clean`, an empty file, and syncs it and its directory.
 
 Opening removes `app.clean`, durably, under the database's lock and before anything writes. If it was there, the open skips the sweep and logs `skipped the sweep: the last shutdown was clean`. So the marker is the shutdown's promise that it left no garbage, and the promise is consumed by the first open that reads it: a crash during that run, or during the open itself, leaves no marker and the next open sweeps.
 
-Nothing else may leave garbage outside the queue. The queue itself keeps an item only while a version a reader may see needs it, and whoever still needs it queues the item again when it retires or rolls it back, so an item kept is not an item lost. An item a pass **gave up** on is lost, since a pass never retries one, and `drain_garbage` reports that and the shutdown then leaves the marker off. The two kinds of garbage a crash leaves, a lost queue and the rows undo left deleted, both come with a crash, which leaves no marker anyway.
+Nothing else may leave garbage outside the queue. The queue itself keeps an item only while a version a reader may see needs it, and whoever still needs it queues the item again when it retires or rolls it back, so an item kept is not an item lost. An item a pass **gave up** on is lost, since a pass never retries one, and `drain_garbage` reports that and the shutdown then leaves the marker off. The sweep state does not depend on the queue: a flag stays on until a reclaim really happens and an entry stays recorded until it really leaves its tree, so an item a pass gave up on is still one the next sweep finds. The two kinds of garbage a crash leaves, a lost queue and the rows undo left deleted, both come with a crash, which leaves no marker anyway.
 
 **The marker belongs to the files beside it.** Restoring a `.db`, `.meta` and log from a backup into a directory that still holds an older `.clean` would skip a sweep those files need. Move or delete the marker with them.
 
@@ -322,8 +343,9 @@ Breaking one of these makes some crash unrecoverable:
 - Log a row's heap write before its index entries, and `End` before the transaction's garbage is queued.
 - Log anything a committed row depends on, such as a sequence's log-ahead, before that row's `Commit`.
 - Give a new kind of record a row in `TxnStatus::after`, and log it through a `TxnLog` in the state the row allows. Decide what the undo walk and `txn_log::complete` do with it.
-- Bump the log's `VERSION` when the record format, or the order `TxnStatus::after` allows, changes.
+- Bump the log's `VERSION` when the layout of a record's body, or the order `TxnStatus::after` allows for the kinds that were already there, changes. A new kind needs no bump: an older binary reads an intact record of a kind it does not know as `CorruptLog` and refuses to open, where a bump would stop it from opening databases written before the kind existed.
 - Write only catalog rows through `Transaction::undoable`. A clean shutdown collects the garbage that leaves by sweeping the system tables alone, and would not find it anywhere else.
+- Leave a tuple deleted only through a `PageOp` that carries its meta, remove an index entry only through `Index::delete_entry`, and retire one only through `Transaction::retire_entry`. That is where [the sweep state](#where-it-looks) is kept up to date, in memory and in the log; a write that goes around it leaves garbage the next sweep after a crash never looks for.
 
 ## Crash tests
 
@@ -332,6 +354,6 @@ Breaking one of these makes some crash unrecoverable:
 - [`recovery.rs`](../../crates/storage/tests/recovery.rs) runs a workload on [`CrashFs`](../../crates/storage/tests/util/crash_fs.rs), which records every write, sync, rename and removal. It then recovers the files a crash after each event would leave, with unsynced writes kept, dropped or torn. Every page must equal what the surviving log records say. A new redo form needs a matching change to this test's oracle.
 - [`txn_recovery.rs`](../../crates/storage/tests/txn_recovery.rs) does the same with transactions that commit, abort or are left open. It checks the rows, the locks and the index entries.
 - [`truncate_recovery.rs`](../../crates/catalog/tests/truncate_recovery.rs), [`drop_recovery.rs`](../../crates/catalog/tests/drop_recovery.rs), [`drop_index_recovery.rs`](../../crates/catalog/tests/drop_index_recovery.rs) and [`ddl_recovery.rs`](../../crates/catalog/tests/ddl_recovery.rs) also check that the pages in `app.db` are exactly those the catalog reaches, so no page leaks.
-- [`sweep.rs`](../../crates/planner/tests/sweep.rs) crashes the startup sweep at every step.
+- [`sweep.rs`](../../crates/planner/tests/sweep.rs) crashes the startup sweep at every step, and [`sweep_bitmap.rs`](../../crates/planner/tests/sweep_bitmap.rs) checks, over random workloads crashed at hundreds of points, that the sweep that reads the sweep state leaves what the sweep that reads everything leaves. [`sweep_state.rs`](../../crates/storage/tests/sweep_state.rs) checks the state's own rules.
 
 `uv run sqltest/run.py recovery` ([`recovery.py`](../../sqltest/recovery.py)) kill -9s a real server while several clients write, restarts it, and checks what the clients saw acknowledged. SIGKILL keeps every write the OS accepted, so only the `CrashFs` tests cover torn pages and lost unsynced writes. `--seed N` replays a run.

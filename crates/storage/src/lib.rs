@@ -8,6 +8,7 @@ pub mod disk;
 pub mod error;
 pub mod index;
 pub mod page;
+pub mod sweep;
 pub mod table;
 pub mod wal;
 

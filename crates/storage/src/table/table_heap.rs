@@ -445,14 +445,7 @@ impl TableHeap {
     /// the tuple; a tuple that is already reclaimed, or not dead, is left
     /// alone.
     pub fn reclaim(&self, rid: Rid, watermark: TxnId) -> Result<bool> {
-        let mtr = self.mtr();
-        let mut guard = mtr.write_page(rid.page_id)?;
-        let page = TablePage::new(guard.data())?;
-        if page.is_dead(rid.slot) || !is_reclaimable(&page.get(rid.slot)?.0, watermark) {
-            return Ok(false);
-        }
-        guard.apply(PageOp::HeapMarkDead { slot: rid.slot })?;
-        Ok(true)
+        reclaim_at(&self.bpm, rid, watermark)
     }
 
     /// The tuples `reclaim` would reclaim at `watermark`, a page's at a
@@ -513,6 +506,52 @@ impl TableHeap {
     fn mtr(&self) -> Mtr<'_> {
         self.bpm.mtr(Logged::System)
     }
+}
+
+/// `TableHeap::reclaim` on the page at `rid`, without the heap it belongs
+/// to: the slot and the page are all a reclaim needs. For the startup
+/// sweep, which finds its pages flagged (see `crate::sweep`) rather than by
+/// walking a heap.
+pub fn reclaim_at(bpm: &Arc<BufferPoolManager>, rid: Rid, watermark: TxnId) -> Result<bool> {
+    let mtr = bpm.mtr(Logged::System);
+    let mut guard = mtr.write_page(rid.page_id)?;
+    let page = TablePage::new(guard.data())?;
+    if page.is_dead(rid.slot) || !is_reclaimable(&page.get(rid.slot)?.0, watermark) {
+        return Ok(false);
+    }
+    guard.apply(PageOp::HeapMarkDead { slot: rid.slot })?;
+    let emptied = !crate::wal::mtr::holds_a_deleted_tuple(guard.data());
+    drop(guard);
+    mtr.commit();
+    // Only once the reclaim is logged: a checkpoint that saves the cleared
+    // flag then also makes the reclaim durable. The latch keeps out writers
+    // that would flag the page again; a page we cannot read keeps its flag.
+    if emptied
+        && let Ok(guard) = bpm.checked_read_page(rid.page_id, AccessType::Lookup)
+        && !crate::wal::mtr::holds_a_deleted_tuple(guard.get_data())
+    {
+        bpm.sweep().unflag(rid.page_id);
+    }
+    Ok(true)
+}
+
+/// The tuples `reclaim_at` would reclaim on the page at `page_id`, in slot
+/// order, and whether the page may still hold others afterwards. An empty
+/// list and `false` for a page that is not a table page: the sweep's flag
+/// may name a page that was freed and made something else since.
+pub fn reclaimable_on(
+    bpm: &Arc<BufferPoolManager>,
+    page_id: PageId,
+    watermark: TxnId,
+) -> Result<Vec<Rid>> {
+    let guard = bpm.checked_read_page(page_id, AccessType::Scan)?;
+    let Ok(page) = TablePage::new(guard.get_data()) else {
+        return Ok(Vec::new());
+    };
+    Ok((page.iter())
+        .filter(|(_, head, _)| is_reclaimable(head, watermark))
+        .map(|(slot, _, _)| Rid::new(page_id, slot))
+        .collect())
 }
 
 /// Every page of the heap whose first page is `first`, in list order.

@@ -120,6 +120,8 @@ impl Walk {
             }
             Kind::Clr => record.undo_next(),
             Kind::Abort => Ok(record.prev_lsn),
+            // Says where the next sweep must look, not what to take back.
+            Kind::Retired => Ok(record.prev_lsn),
             Kind::Commit | Kind::Completion | Kind::End | Kind::System => {
                 Err(StorageError::CorruptLog(format!(
                     "the {:?} at {lsn} is in the undo of transaction {}",

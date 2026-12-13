@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use common::{Column, DataType, IndexKind, PageId, Schema, UniqueKey, ValueError};
+use common::{Column, DataType, IndexKind, PageId, Schema, Tuple, UniqueKey, ValueError};
 use parking_lot::{RwLock, RwLockReadGuard};
 use storage::StorageError;
 use storage::buffer::arc_replacer::AccessType;
@@ -1032,26 +1032,86 @@ impl Catalog {
     }
 
     /// Collects, through `tm`, the garbage a restart left where no queue
-    /// holds it: every deleted tuple no transaction can see, in the system
-    /// tables and in every table, and every index entry that no version
-    /// needs. Sequences are left alone: their row is rewritten in place and
-    /// never deleted. Holds a page's tuples or `batch` entries at a time.
-    /// For opening the database, before any transaction begins.
+    /// holds it, looking only where the sweep state says it can be: the
+    /// flagged table pages and the retired index entries, as the last
+    /// checkpoint saved them and the log after it names them (see
+    /// `storage::sweep`). Falls back to [`Catalog::sweep_all`] if that
+    /// state is missing, unreadable or was too large to save. For opening the
+    /// database, before any transaction begins.
+    ///
+    /// No garbage escapes it. A deleted tuple is on a flagged page, because
+    /// the write that deleted it flagged the page, under the page's latch,
+    /// and only a reclaim that leaves the page with none takes the flag
+    /// off; a crash between the two reads the flag as set again, since only
+    /// checkpoints save it, and redo sets it from the page itself anyway.
+    /// An index entry no version needs is one some write retired, and a
+    /// write logs what it retires, so the entry is in the saved state or in
+    /// the log past the checkpoint that saved it. It stays in the state
+    /// until it really leaves its tree, so garbage collection keeping it
+    /// does not lose it.
     pub fn sweep(&self, tm: &TransactionManager, batch: usize) -> Result<Swept> {
+        let state = self.bpm.sweep();
+        let work = state.work();
+        if work.full {
+            let swept = self.sweep_all(tm, batch)?;
+            state.swept(&work);
+            return Ok(swept);
+        }
+        let mut swept = Swept::default();
+        for &page_id in &work.pages {
+            swept.tuples += tm.sweep_page(page_id)?;
+        }
+        let by_header: HashMap<PageId, (Arc<IndexedTable>, Arc<Index>)> =
+            (self.indexed_tables().iter())
+                .flat_map(|(table, indexes)| {
+                    (indexes.iter()).map(|index| {
+                        let entry = (Arc::clone(table), Arc::clone(&index.index));
+                        (index.header_page_id, entry)
+                    })
+                })
+                .collect();
+        for entry in &work.entries {
+            // A tree a truncate or a drop replaced holds nothing any more.
+            let Some((table, index)) = by_header.get(&entry.header) else {
+                continue;
+            };
+            let key = Tuple::from_bytes(entry.key.clone());
+            let locator = entry.locator.as_row_locator();
+            swept.entries += usize::from(tm.sweep_entry(table, index, &key, &locator)?);
+        }
+        state.swept(&work);
+        Ok(swept)
+    }
+
+    /// Every table of the database as its index entries need it, with its
+    /// indexes.
+    fn indexed_tables(&self) -> Vec<(Arc<IndexedTable>, Vec<Arc<IndexInfo>>)> {
+        (self.tables().into_iter())
+            .map(|table| {
+                let primary_key = self.primary_key_index(table.oid);
+                let indexed = IndexedTable::new(
+                    Arc::clone(&table.heap),
+                    table.schema.clone(),
+                    primary_key.map(|index| Arc::clone(&index.index)),
+                );
+                (Arc::new(indexed), self.table_indexes(&table.name))
+            })
+            .collect()
+    }
+
+    /// `sweep` by reading every page of every heap and every entry of every
+    /// index, for a database whose saved sweep state cannot be trusted to
+    /// name all the garbage. Holds a page's tuples or `batch` entries at a
+    /// time.
+    pub fn sweep_all(&self, tm: &TransactionManager, batch: usize) -> Result<Swept> {
         let mut swept = Swept {
             tuples: self.sweep_system(tm)?,
             entries: 0,
         };
-        for table in self.tables() {
+        for (table, indexes) in self.indexed_tables() {
             swept.tuples += tm.sweep_heap(&table.heap)?;
-            let primary_key = self.primary_key_index(table.oid);
-            let indexed = Arc::new(IndexedTable::new(
-                Arc::clone(&table.heap),
-                table.schema.clone(),
-                primary_key.map(|index| Arc::clone(&index.index)),
-            ));
-            for index in self.table_indexes(&table.name) {
-                swept.entries += tm.sweep_index(&indexed, &index.index, batch)?;
+            for index in indexes {
+                swept.entries += tm.sweep_index(&table, &index.index, batch)?;
             }
         }
         Ok(swept)

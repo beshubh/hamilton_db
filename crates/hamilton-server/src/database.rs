@@ -64,7 +64,19 @@ impl Database {
             }
             false => {
                 let started = Instant::now();
+                let scope = storage.bpm.sweep().scope();
                 let swept = catalog.sweep(root.transaction_manager(), SWEEP_BATCH)?;
+                match scope.full {
+                    true => log::info!(
+                        "swept every page of the database: it saved no state to sweep by"
+                    ),
+                    false => log::info!(
+                        "swept {} of the database's {} pages and {} retired index entries",
+                        scope.pages,
+                        storage.bpm.disk_manager().next_page_id(),
+                        scope.entries,
+                    ),
+                }
                 log::info!(
                     "swept {} dead tuples and {} index entries in {} ms",
                     swept.tuples,

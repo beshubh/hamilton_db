@@ -16,6 +16,7 @@ use crate::index::{IndexMetadata, IndexTrait, LocatorKind, RowLocator};
 use crate::page::PAGE_SIZE;
 use crate::page::btree_header_page::BtreeHeaderPage;
 use crate::page::btree_page::{KeyComparator, check_key_size};
+use crate::sweep::SweepState;
 use crate::wal::Logged;
 
 type Tree = Btree<EntryComparator>;
@@ -426,6 +427,10 @@ impl BtreeIndex {
         Tree::new("", header_page_id, bpm, comparator)
     }
 
+    fn sweep(&self) -> &Arc<SweepState> {
+        self.tree.bpm().bpm().sweep()
+    }
+
     /// The tree, whose keys are entries as its comparator's `key_of` reads
     /// them.
     pub fn tree(&self) -> &Btree<EntryComparator> {
@@ -579,8 +584,24 @@ impl IndexTrait for BtreeIndex {
 
     fn delete_entry(&self, key: &Tuple, locator: &RowLocator) -> Result<bool> {
         self.check_locator(locator);
-        self.tree
-            .remove(&self.tree.comparator().entry(key.data(), locator))
+        let removed = self
+            .tree
+            .remove(&self.tree.comparator().entry(key.data(), locator))?;
+        // An entry that has left the tree is no longer one the next sweep
+        // has to check.
+        self.sweep()
+            .removed(self.header_page_id(), key.data(), locator);
+        Ok(removed)
+    }
+
+    fn header_page_id(&self) -> PageId {
+        self.tree.header_page_id()
+    }
+
+    fn note_retired(&self, key: &Tuple, locator: &RowLocator) {
+        self.check_locator(locator);
+        self.sweep()
+            .retired(self.header_page_id(), key.data(), locator);
     }
 
     fn scan_key(&self, key: &Tuple, result: &mut Vec<RowLocator>) -> Result<()> {
