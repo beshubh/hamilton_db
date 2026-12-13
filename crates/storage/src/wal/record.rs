@@ -57,8 +57,7 @@ pub enum Kind {
     End = 7,
     /// Index entries the transaction's writes retired, for the sweep that
     /// follows a crash (see [`crate::sweep`]). Changes no page, so neither
-    /// redo nor undo applies it; a log written before this kind existed
-    /// holds none.
+    /// redo nor undo applies it.
     Retired = 8,
 }
 

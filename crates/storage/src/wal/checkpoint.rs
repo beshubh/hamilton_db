@@ -33,8 +33,8 @@ pub(crate) struct Checkpoint {
     /// The transactions with records before `start_lsn` and no `End`.
     pub att: Att,
     /// What the next startup sweep must look at, as `SweepState::save`
-    /// wrote it, or `None` for a checkpoint saved before this was kept, in
-    /// which case the next sweep looks at everything (see `crate::sweep`).
+    /// wrote it, or `None` if the checkpoint ends without it, in which case
+    /// the next sweep looks at everything (see `crate::sweep`).
     pub sweep: Option<Vec<u8>>,
 }
 
@@ -79,7 +79,7 @@ impl Checkpoint {
             })
             .collect();
         let (att, rest) = Att::decode(rest)?;
-        // A checkpoint saved before the sweep state was kept ends here.
+        // A checkpoint with no sweep state ends here.
         let sweep = (!rest.is_empty()).then(|| rest.to_vec());
         Ok(Self {
             start_lsn: u64_at(0),
@@ -378,8 +378,8 @@ mod tests {
         assert!(TablePage::new(guard.get_data()).is_ok());
     }
 
-    /// A `.meta` written before the sweep state was kept has no section for
-    /// it. The open that reads one sweeps everything rather than take the
+    /// A checkpoint that ends without a sweep state section is not
+    /// trusted. The open that reads one sweeps everything rather than take the
     /// part of the state it can see for all of it.
     #[test]
     fn a_checkpoint_with_no_sweep_state_asks_for_a_whole_sweep() {

@@ -313,7 +313,7 @@ An entry no live version needs is one that some write retired. Every retirement 
 
 Each part of the state has a cap; past it the checkpoint saves nothing but "sweep everything".
 
-**Falling back.** `Catalog::sweep_all` is the old sweep, reading every page of every heap and every entry of every index. The open uses it when the saved state cannot be trusted to name all the garbage: a `.meta` written before any of this was kept has no sweep state in it (the checkpoint's bytes simply end earlier, so no version constant changed and old databases still open), one whose state does not read back is treated the same way, a database that has never been checkpointed holds no page of ours anyway, and a state that grew past its cap was saved as the flag alone. A sweep that honours the flag clears it, so one open pays for it.
+**Falling back.** `Catalog::sweep_all` is the old sweep, reading every page of every heap and every entry of every index. The open uses it when the saved state cannot be trusted to name all the garbage: a checkpoint whose sweep state is missing or does not read back, a database that has never been checkpointed holds no page of ours anyway, and a state that grew past its cap was saved as the flag alone. A sweep that honours the flag clears it, so one open pays for it.
 
 Startup therefore costs the garbage, not the database. `swept 12 of the database's 2097153 pages and 48 retired index entries` is the line to look for.
 

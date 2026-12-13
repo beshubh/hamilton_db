@@ -35,8 +35,8 @@
 //! or in the log after the checkpoint that saved it, or in both.
 //!
 //! Each part has a cap. Past it a checkpoint saves the whole-sweep flag
-//! instead, and the next open sweeps everything, as an open of a database
-//! saved before any of this did. Nothing here may be lost quietly.
+//! instead, and the next open sweeps everything. Nothing here may be lost
+//! quietly.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};

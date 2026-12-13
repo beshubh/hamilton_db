@@ -38,8 +38,7 @@ pub(crate) fn recover(bpm: &Arc<BufferPoolManager>) -> Result<()> {
         )));
     }
     // A state that is missing, or that does not read back, says nothing
-    // about where the garbage is: a database saved before any of it was
-    // kept is swept whole, and so is one whose saved state we cannot trust.
+    // about where the garbage is, so the database is swept whole.
     match &checkpoint.sweep {
         Some(saved) if bpm.sweep().restore(saved).is_ok() => {}
         _ => bpm.sweep().require_full(),

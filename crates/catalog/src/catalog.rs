@@ -1036,8 +1036,7 @@ impl Catalog {
     /// flagged table pages and the retired index entries, as the last
     /// checkpoint saved them and the log after it names them (see
     /// `storage::sweep`). Falls back to [`Catalog::sweep_all`] if that
-    /// state is missing or was too large to save, which is how a database
-    /// written before any of it was kept is swept. For opening the
+    /// state is missing, unreadable or was too large to save. For opening the
     /// database, before any transaction begins.
     ///
     /// No garbage escapes it. A deleted tuple is on a flagged page, because
