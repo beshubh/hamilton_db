@@ -10,12 +10,13 @@ It does this with a write-ahead log (WAL) and the ARIES recovery algorithm, adap
 
 ## The files on disk
 
-A database named `app` is three kinds of file:
+A database named `app` is four kinds of file:
 
 | File | What it holds |
 |---|---|
 | `app.db` | The pages: table pages, B+ tree pages, the catalog. Written lazily, in any order. |
-| `app.log.00000001`, `app.log.00000002`, ... | The log, split into 64 MiB segments. Appended in order, and synced at commit. |
+| `app.log.00000001`, `app.log.00000002`, ... | The log, split into segments (64 MiB by default). Appended in order, and synced at commit. |
+| `app.log.spare.N` | Retired segments kept to be written over as later ones. See [Spare segments](#spare-segments). |
 | `app.meta` | The last checkpoint (ARIES's "master record") and the page directory. Replaced with one atomic rename. |
 
 The rule that makes the rest work is that **a page is written to `app.db` only after every log record that changed it is synced to the log.** The log is therefore always at least as new as the pages, and recovery can rebuild any page from it.
@@ -215,7 +216,7 @@ Two orderings make undo safe, and nothing checks them automatically:
 
 ## Checkpoints
 
-A checkpoint limits how much log recovery reads, and lets old log segments be deleted. A background thread takes a **fuzzy** checkpoint every 30 seconds, or after a segment's worth of log, while transactions keep running ([`checkpoint.rs`](../../crates/storage/src/wal/checkpoint.rs)).
+A checkpoint limits how much log recovery reads, and lets old log segments be retired. A background thread takes a **fuzzy** checkpoint every 5 minutes, or once the log has grown by half of `WalOptions::max_size` (512 MiB of the 1 GiB default), while transactions keep running ([`checkpoint.rs`](../../crates/storage/src/wal/checkpoint.rs)).
 
 The two ARIES tables are not separate structures here:
 
@@ -228,11 +229,17 @@ A checkpoint:
 2. briefly holds off log appends, then reads the log's end (`start_lsn`), copies the active transaction table, and collects the dirty pages with their `rec_lsn`;
 3. syncs the log and `app.db`;
 4. writes `app.meta.tmp` with the checkpoint (`start_lsn`, `redo_lsn` = oldest `rec_lsn`, the dirty pages, the active transactions, the next Tid and the next page id) and the page directory, then renames it over `app.meta`;
-5. deletes every log segment that recovery from this checkpoint will never read. That means everything before the oldest of `redo_lsn`, `start_lsn` and the first record of each active transaction.
+5. retires every log segment that recovery from this checkpoint will never read. That means everything before the oldest of `redo_lsn`, `start_lsn` and the first record of each active transaction.
 
 The log has no checkpoint records. `app.meta` is the checkpoint, and the rename publishes it atomically. A transaction left open keeps every log segment since its first record.
 
 A **sharp** checkpoint writes every dirty page first. A clean shutdown (`Storage::close`) takes one, and so does the end of recovery.
+
+### Spare segments
+
+A retired segment is deleted, unless the file system recycles (`Fs::recycles`, which the server turns on by default). Then the segment may be renamed to a spare, and a later segment is written over it, because overwriting a file's blocks costs a sync far less than appending new ones. The stale records in a spare are never read: each is sealed with its own LSN, and every one of them is below the new segment's.
+
+A spare is kept only while there are at most `max_spares`, and the spares hold at most a target between `min_size` and `max_size`, which follows how large the live log was at recent checkpoints. The formula is in `Log::keeps` ([`log.rs`](../../crates/storage/src/wal/log.rs)). Spares come on top of the live log, which checkpoints at half of `max_size` keep under it: a checkpoint keeps the log back to about the previous one's start, so the live log reaches up to twice the growth that triggers one. Counting spares against `max_size` as well left none to write over, and commits stayed as slow as without recycling.
 
 ## Restart: analysis, redo, undo
 
@@ -285,7 +292,7 @@ Afterwards no row stays locked. MVTO's in-memory state (the version chain, read 
 
 ### The end of recovery
 
-Recovery ends with a sharp checkpoint. It then checks that no page is dirty and no transaction is left. The next open has nothing to redo, and every log segment but the last is deleted.
+Recovery ends with a sharp checkpoint. It then checks that no page is dirty and no transaction is left. The next open has nothing to redo, and every log segment but the last is retired.
 
 **A crash during recovery is just another crash.** Redo logs nothing. Completion and undo do log, so the next recovery redoes the stamps and `Clr`s that reached the log and continues from there.
 

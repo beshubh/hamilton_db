@@ -14,8 +14,42 @@ use parser::Statement;
 use planner::{Described, EngineError, ExecutionEngine, Output, TransactionStatus};
 use storage::Storage;
 use storage::buffer::buffer_pool_manager::DEFAULT_POOL_SIZE;
-use storage::disk::fs::OsFs;
-use storage::wal::{CHECKPOINT_INTERVAL, SEGMENT_SIZE};
+use storage::disk::fs::{Fs, OsFs, RecyclingFs};
+use storage::wal::{
+    CHECKPOINT_INTERVAL, MAX_SPARES, MAX_WAL_SIZE, MIN_WAL_SIZE, SEGMENT_SIZE, WalOptions,
+};
+
+/// How `Database::open_with` opens a database.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Frames in the buffer pool.
+    pub pool_size: usize,
+    /// Log growth that starts a new log segment.
+    pub log_segment_size: u64,
+    /// Writes new log segments over old ones instead of removing those.
+    pub recycle_log: bool,
+    /// Retired log segments are kept to be written over up to this many
+    /// bytes, however little the log needed lately.
+    pub wal_min_size: u64,
+    /// The live log stays under this: a checkpoint is taken when it grows by
+    /// half of it. Spare segments hold at most this much more.
+    pub wal_max_size: u64,
+    /// Most retired segments kept to be written over.
+    pub wal_max_spares: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            pool_size: DEFAULT_POOL_SIZE,
+            log_segment_size: SEGMENT_SIZE,
+            recycle_log: true,
+            wal_min_size: MIN_WAL_SIZE,
+            wal_max_size: MAX_WAL_SIZE,
+            wal_max_spares: MAX_SPARES,
+        }
+    }
+}
 
 pub struct Database {
     storage: Storage,
@@ -32,24 +66,28 @@ impl Database {
     /// `.meta` file and log segments sit next to it. Fails if another
     /// process has it open.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(path, DEFAULT_POOL_SIZE, SEGMENT_SIZE)
+        Self::open_with(path, &Options::default())
     }
 
-    /// `open` with `pool_size` frames in the buffer pool, starting a log
-    /// segment, and taking a checkpoint, each time the log grows by
-    /// `log_segment_size` bytes.
-    pub fn open_with(
-        path: impl AsRef<Path>,
-        pool_size: usize,
-        log_segment_size: u64,
-    ) -> Result<Self> {
+    /// `open` as `options` say.
+    pub fn open_with(path: impl AsRef<Path>, options: &Options) -> Result<Self> {
         let started = Instant::now();
-        let storage = storage::open_with(
-            Arc::new(OsFs),
+        let fs: Arc<dyn Fs> = if options.recycle_log {
+            Arc::new(RecyclingFs(Arc::new(OsFs)))
+        } else {
+            Arc::new(OsFs)
+        };
+        let storage = storage::wal::open_with_options(
+            fs,
             path,
-            pool_size,
+            options.pool_size,
             Some(CHECKPOINT_INTERVAL),
-            log_segment_size,
+            WalOptions {
+                segment_size: options.log_segment_size,
+                min_size: options.wal_min_size,
+                max_size: options.wal_max_size,
+                max_spares: options.wal_max_spares,
+            },
         )?;
         log::info!("recovered in {} ms", started.elapsed().as_millis());
         let catalog = Arc::new(Catalog::open(Arc::clone(&storage.bpm))?);
