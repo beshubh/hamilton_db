@@ -11,7 +11,7 @@
 //!   would take: one whose newest version is deleted and not yet dead. The
 //!   flag goes on inside the mini-transaction that deletes the tuple
 //!   ([`MtrPage::apply`](crate::wal::MtrPage::apply)) and comes off, under
-//!   the same page latch, only once a reclaim leaves no such tuple on the
+//!   a page latch, only once a logged reclaim has left no such tuple on the
 //!   page. So an extra flag costs one page read and a missing flag cannot
 //!   happen while the page is latched.
 //! - **Entries.** An index entry is a candidate while it is retired and

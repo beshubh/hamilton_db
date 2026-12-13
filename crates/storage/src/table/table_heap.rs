@@ -520,9 +520,16 @@ pub fn reclaim_at(bpm: &Arc<BufferPoolManager>, rid: Rid, watermark: TxnId) -> R
         return Ok(false);
     }
     guard.apply(PageOp::HeapMarkDead { slot: rid.slot })?;
-    // Under the page's write latch, which every write that leaves a deleted
-    // tuple on the page takes too, so no flag is lost here.
-    if !crate::wal::mtr::holds_a_deleted_tuple(guard.data()) {
+    let emptied = !crate::wal::mtr::holds_a_deleted_tuple(guard.data());
+    drop(guard);
+    mtr.commit();
+    // Only once the reclaim is logged: a checkpoint that saves the cleared
+    // flag then also makes the reclaim durable. The latch keeps out writers
+    // that would flag the page again; a page we cannot read keeps its flag.
+    if emptied
+        && let Ok(guard) = bpm.checked_read_page(rid.page_id, AccessType::Lookup)
+        && !crate::wal::mtr::holds_a_deleted_tuple(guard.get_data())
+    {
         bpm.sweep().unflag(rid.page_id);
     }
     Ok(true)
