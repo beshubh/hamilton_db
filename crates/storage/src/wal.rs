@@ -12,6 +12,7 @@ pub mod txn_log;
 pub(crate) mod undo;
 
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -252,7 +253,11 @@ pub fn open_with_options(
 /// caller take back a commit that a crash keeps; recovery finishes the work
 /// from the log instead.
 pub(crate) fn fatal(why: fmt::Arguments<'_>) -> ! {
-    eprintln!("hamilton: {why}");
+    if ::log::log_enabled!(::log::Level::Error) {
+        ::log::error!("{why}");
+    } else {
+        let _ = writeln!(std::io::stderr(), "hamilton: {why}");
+    }
     std::process::abort()
 }
 
@@ -277,5 +282,28 @@ impl Drop for NoUnwind {
         if std::thread::panicking() {
             fatal(format_args!("panicked while {}", self.0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    #[test]
+    fn fatal_says_why_without_a_logger() {
+        const CHILD: &str = "HAMILTON_TEST_FATAL";
+        if std::env::var_os(CHILD).is_some() {
+            super::fatal(format_args!("the reason"));
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "wal::tests::fatal_says_why_without_a_logger"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "hamilton: the reason\n"
+        );
     }
 }

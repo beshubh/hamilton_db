@@ -287,8 +287,9 @@ impl<'a> Mtr<'a> {
                     Err(e) => {
                         // The free is logged; a checkpoint must not save a
                         // directory that still lists the page.
-                        eprintln!("hamilton: cannot delete page {page_id}, freed at {lsn}: {e}");
-                        std::process::abort()
+                        fatal(format_args!(
+                            "cannot delete page {page_id}, freed at {lsn}: {e}"
+                        ))
                     }
                     Ok(()) => break,
                 }
@@ -391,12 +392,11 @@ fn check_redo(changed: &[Changed], ops: &[u8]) {
         }
         let result = logged.apply(&mut redone);
         if result.is_err() || redone.0 != *page.guard.get_data() {
-            eprintln!(
-                "hamilton: redo of the ops on page {} would not give the page they made: {result:?}, {:?}",
+            fatal(format_args!(
+                "redo of the ops on page {} would not give the page they made: {result:?}, {:?}",
                 page.guard.page_id(),
                 logged.iter().collect::<Vec<_>>(),
-            );
-            std::process::abort();
+            ));
         }
     }
 }
@@ -407,8 +407,7 @@ impl Drop for Mtr<'_> {
         if std::thread::panicking() && !(state.changed.is_empty() && state.frees.is_empty()) {
             // The panic may have stopped a change halfway; logging it would
             // make that durable. Recovery redoes whole mtrs only.
-            eprintln!("hamilton: panicked in the middle of a page change");
-            std::process::abort();
+            fatal(format_args!("panicked in the middle of a page change"));
         }
         self.finish();
     }

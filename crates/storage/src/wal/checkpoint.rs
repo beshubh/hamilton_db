@@ -206,7 +206,7 @@ fn take(bpm: &BufferPoolManager, last_start: &mut Lsn) -> Result<Checkpoint> {
     *last_start = start_lsn;
     // The checkpoint is saved; a segment left behind is removed by the next.
     if let Err(e) = log.remove_segments_before(checkpoint.log_needed_from()) {
-        eprintln!("hamilton: cannot remove old log segments: {e}");
+        log::warn!("cannot remove old log segments: {e}");
     }
     Ok(checkpoint)
 }
@@ -263,7 +263,7 @@ fn run(
             continue;
         }
         if let Err(e) = fuzzy(bpm) {
-            eprintln!("hamilton: checkpoint failed: {e}");
+            log::error!("checkpoint failed: {e}");
         }
         (last_time, last_end) = (Instant::now(), end);
     }
