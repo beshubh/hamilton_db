@@ -142,17 +142,38 @@ impl Checkpoints {
 /// changed before the last checkpoint began are written, so redo never
 /// reads much more than two checkpoint intervals of log.
 pub fn fuzzy(bpm: &BufferPoolManager) -> Result<()> {
-    let mut last_start = bpm.checkpoints().last_start.lock();
-    bpm.flush_older_than(*last_start)?;
-    take(bpm, &mut last_start).map(drop)
+    run_logged(bpm, "fuzzy", |last_start| bpm.flush_older_than(last_start)).map(drop)
 }
 
 /// Takes a sharp checkpoint: writes every dirty page first, so that,
 /// unless pages change meanwhile, recovery has nothing to redo.
 pub(crate) fn sharp(bpm: &BufferPoolManager) -> Result<Checkpoint> {
+    run_logged(bpm, "sharp", |_| bpm.flush_all_pages())
+}
+
+/// Takes a checkpoint once `flush`, given the last one's `start_lsn`, has
+/// written its pages and counted them. Logs it only after letting go of
+/// `last_start`, so a slow stderr holds up no other checkpoint.
+fn run_logged(
+    bpm: &BufferPoolManager,
+    kind: &str,
+    flush: impl FnOnce(Lsn) -> Result<usize>,
+) -> Result<Checkpoint> {
     let mut last_start = bpm.checkpoints().last_start.lock();
-    bpm.flush_all_pages()?;
-    take(bpm, &mut last_start)
+    let started = Instant::now();
+    let written = flush(*last_start)?;
+    let checkpoint = take(bpm, &mut last_start)?;
+    drop(last_start);
+    let (first, end) = (bpm.log().first_lsn(), bpm.log().end());
+    log::info!(
+        "{kind} checkpoint: wrote {written} pages in {} ms, {} left dirty; redo from {}; \
+         the live log is {} bytes from {first}",
+        started.elapsed().as_millis(),
+        checkpoint.dirty.len(),
+        checkpoint.redo_lsn,
+        end - first,
+    );
+    Ok(checkpoint)
 }
 
 fn take(bpm: &BufferPoolManager, last_start: &mut Lsn) -> Result<Checkpoint> {
@@ -206,7 +227,7 @@ fn take(bpm: &BufferPoolManager, last_start: &mut Lsn) -> Result<Checkpoint> {
     *last_start = start_lsn;
     // The checkpoint is saved; a segment left behind is removed by the next.
     if let Err(e) = log.remove_segments_before(checkpoint.log_needed_from()) {
-        eprintln!("hamilton: cannot remove old log segments: {e}");
+        log::warn!("cannot remove old log segments: {e}");
     }
     Ok(checkpoint)
 }
@@ -263,7 +284,7 @@ fn run(
             continue;
         }
         if let Err(e) = fuzzy(bpm) {
-            eprintln!("hamilton: checkpoint failed: {e}");
+            log::error!("checkpoint failed: {e}");
         }
         (last_time, last_end) = (Instant::now(), end);
     }

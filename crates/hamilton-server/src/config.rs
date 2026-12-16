@@ -46,7 +46,8 @@ over the Postgres wire protocol until Ctrl-C or SIGTERM.
 A SIZE is a number of bytes or one with a binary unit: 512KiB, 64MiB, 1GiB.
 K, M and G work too, and KB, MB and GB mean KiB, MiB and GiB.
 
-Set HAMILTON_LOG to error, warn, info, debug or trace to log to stderr.";
+Set HAMILTON_LOG to off, error, warn (the default), info, debug or trace to
+choose what is logged to stderr.";
 
 const DEFAULT_DATABASE: &str = "hamilton.db";
 

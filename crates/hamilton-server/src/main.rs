@@ -1,5 +1,9 @@
+use std::io::Write;
+use std::time::SystemTime;
+
 use anyhow::Context;
 
+use common::timestamp::Millis;
 use hamilton_server::config::{Flags, USAGE};
 use hamilton_server::{Database, Server};
 
@@ -8,9 +12,10 @@ use hamilton_server::{Database, Server};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Writes `log` records to stderr. Off unless HAMILTON_LOG is set, not
-/// RUST_LOG: a test runner that reads only the startup line would inherit a
-/// RUST_LOG exported for other tools, fill its stderr pipe and block us.
+/// Writes `log` records to stderr: warnings and errors, unless HAMILTON_LOG
+/// says otherwise. No more than that by default, and RUST_LOG is ignored: a
+/// parent that stops reading our stderr after the startup line would let the
+/// pipe fill and block us.
 struct StderrLogger;
 
 impl log::Log for StderrLogger {
@@ -20,12 +25,18 @@ impl log::Log for StderrLogger {
 
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) {
-            eprintln!(
-                "hamilton-server: {} {}: {}",
+            let now = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
+            let line = format!(
+                "{} [{}] {} {}: {}\n",
+                Millis(now.as_micros() as i64),
+                std::thread::current().name().unwrap_or("?"),
                 record.level(),
                 record.target(),
                 record.args()
             );
+            // `eprintln!` would panic, and end a background thread, once
+            // whoever reads stderr is gone.
+            let _ = std::io::stderr().write_all(line.as_bytes());
         }
     }
 
@@ -33,14 +44,14 @@ impl log::Log for StderrLogger {
 }
 
 fn init_logging() -> anyhow::Result<()> {
-    let Ok(level) = std::env::var("HAMILTON_LOG") else {
-        return Ok(());
+    let level = match std::env::var("HAMILTON_LOG") {
+        Ok(level) => level.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "HAMILTON_LOG must be off, error, warn, info, debug or trace, not {level:?}"
+            )
+        })?,
+        Err(_) => log::LevelFilter::Warn,
     };
-    let level: log::LevelFilter = level.parse().map_err(|_| {
-        anyhow::anyhow!(
-            "HAMILTON_LOG must be off, error, warn, info, debug or trace, not {level:?}"
-        )
-    })?;
     log::set_logger(&StderrLogger).map_err(|err| anyhow::anyhow!("{err}"))?;
     log::set_max_level(level);
     Ok(())

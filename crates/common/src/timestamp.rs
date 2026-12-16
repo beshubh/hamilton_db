@@ -91,17 +91,8 @@ pub fn parse(text: &str) -> Result<i64> {
 /// Writes `micros` as `YYYY-MM-DD HH:MM:SS[.ffffff]+00`, the fraction
 /// without trailing zeros.
 pub(crate) fn format(micros: i64, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let (year, month, day) = civil_from_days(micros.div_euclid(MICROS_PER_DAY));
-    let time = micros.rem_euclid(MICROS_PER_DAY);
-    let seconds = time / MICROS_PER_SECOND;
-    write!(
-        f,
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    )?;
-    let mut fraction = time % MICROS_PER_SECOND;
+    write_seconds(micros, f)?;
+    let mut fraction = micros.rem_euclid(MICROS_PER_SECOND);
     if fraction != 0 {
         let mut width = 6;
         while fraction % 10 == 0 {
@@ -111,6 +102,28 @@ pub(crate) fn format(micros: i64, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, ".{fraction:0width$}")?;
     }
     f.write_str("+00")
+}
+
+/// Shows a timestamp as `YYYY-MM-DD HH:MM:SS.mmm+00`, always the same width.
+pub struct Millis(pub i64);
+
+impl fmt::Display for Millis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_seconds(self.0, f)?;
+        write!(f, ".{:03}+00", self.0.rem_euclid(MICROS_PER_SECOND) / 1000)
+    }
+}
+
+fn write_seconds(micros: i64, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let (year, month, day) = civil_from_days(micros.div_euclid(MICROS_PER_DAY));
+    let seconds = micros.rem_euclid(MICROS_PER_DAY) / MICROS_PER_SECOND;
+    write!(
+        f,
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
 }
 
 struct Cursor<'a>(&'a [u8]);
@@ -258,6 +271,20 @@ mod tests {
         assert_eq!(
             shown("2026-11-02 10:51:00.000000"),
             "2026-11-02 10:51:00+00"
+        );
+    }
+
+    #[test]
+    fn millis_are_always_three_digits() {
+        let shown = |text| Millis(parse(text).unwrap()).to_string();
+        assert_eq!(shown("2026-11-02 10:51:00"), "2026-11-02 10:51:00.000+00");
+        assert_eq!(
+            shown("2026-11-02 10:51:00.0509"),
+            "2026-11-02 10:51:00.050+00"
+        );
+        assert_eq!(
+            shown("1969-12-31 23:59:59.9999"),
+            "1969-12-31 23:59:59.999+00"
         );
     }
 

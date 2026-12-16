@@ -107,8 +107,9 @@ impl ReadPageGuard {
         self.frame.rec_lsn()
     }
 
-    /// Writes the page to disk if it is dirty, then marks it clean.
-    pub(crate) fn flush(&self, disk_scheduler: &DiskScheduler, log: &Log) -> Result<()> {
+    /// Writes the page to disk if it is dirty, then marks it clean. Returns
+    /// whether it was dirty.
+    pub(crate) fn flush(&self, disk_scheduler: &DiskScheduler, log: &Log) -> Result<bool> {
         flush_page(self.page_id, &self.frame, self.buf(), disk_scheduler, log)
     }
 
@@ -303,21 +304,23 @@ fn unpin_frame(
     }
 }
 
-/// Writes the page to disk if it is dirty, then marks it clean. `data` must
-/// be the frame's data seen through its latch, held until this returns, so no
-/// writer can change the page between the copy and marking it clean.
+/// Writes the page to disk if it is dirty, then marks it clean. Returns
+/// whether it was dirty. `data` must be the frame's data seen through its
+/// latch, held until this returns, so no writer can change the page between
+/// the copy and marking it clean.
 pub(crate) fn flush_page(
     page_id: PageId,
     frame: &FrameHeader,
     data: &PageBuf,
     disk_scheduler: &DiskScheduler,
     log: &Log,
-) -> Result<()> {
-    if let Some(write) = queue_write(page_id, frame, data, disk_scheduler, log)? {
-        write.wait()?;
-        frame.mark_clean();
-    }
-    Ok(())
+) -> Result<bool> {
+    let Some(write) = queue_write(page_id, frame, data, disk_scheduler, log)? else {
+        return Ok(false);
+    };
+    write.wait()?;
+    frame.mark_clean();
+    Ok(true)
 }
 
 /// Queues a write of the page if it is dirty, once the log is durable up to

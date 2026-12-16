@@ -86,7 +86,7 @@ impl Server {
                 let stream = match stream {
                     Ok(stream) => stream,
                     Err(err) => {
-                        eprintln!("hamilton-server: accepting a connection failed: {err}");
+                        log::error!("accepting a connection failed: {err}");
                         continue;
                     }
                 };
@@ -103,14 +103,12 @@ impl Server {
                         if let Ok(Err(err)) = served
                             && !is_hang_up(&err)
                         {
-                            eprintln!("hamilton-server: connection {id}: {err}");
+                            log::warn!("{err}");
                         }
                         open.lock().unwrap().remove(&id);
                     });
                 if let Err(err) = spawned {
-                    eprintln!(
-                        "hamilton-server: starting a thread for connection {id} failed: {err}"
-                    );
+                    log::error!("starting a thread for connection {id} failed: {err}");
                     open.lock().unwrap().remove(&id);
                 }
             }
