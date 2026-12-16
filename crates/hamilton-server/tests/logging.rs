@@ -183,3 +183,49 @@ fn off_logs_nothing() {
     send_garbage(&server);
     assert_eq!(server.crash(), "");
 }
+
+#[test]
+fn recovery_and_checkpoints_are_logged_at_info() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(dir.path(), None);
+    insert(&server);
+    let (mut open, mut other) = (server.connect(), server.connect());
+    run(&mut open, "BEGIN");
+    run(&mut open, "INSERT INTO t (n) VALUES (2)");
+    // Its commit makes every record before it durable, so recovery sees the
+    // open transaction's.
+    run(&mut other, "INSERT INTO t (n) VALUES (3)");
+    server.crash();
+
+    let server = Server::start(dir.path(), Some("info"));
+    let messages = |text: &str, source: &str| -> Vec<String> {
+        text.lines()
+            .filter_map(parse)
+            .filter(|&(thread, level, target, _)| {
+                (thread, level, target) == ("main", "INFO", source)
+            })
+            .map(|(.., message)| message.to_owned())
+            .collect()
+    };
+    let recovery = messages(&server.startup, "storage::wal::recovery");
+    let [held, redone, finished] = &recovery[..] else {
+        panic!("{}", server.startup)
+    };
+    assert!(held.contains("the log holds"), "{held}");
+    assert!(
+        redone.contains("redo read") && !redone.contains("read 0 "),
+        "{redone}"
+    );
+    assert!(finished.contains("undid 1 uncommitted"), "{finished}");
+
+    run(&mut server.connect(), "INSERT INTO t (n) VALUES (4)");
+    let logged = server.shut_down();
+    let checkpoints = messages(&logged, "storage::wal::checkpoint");
+    assert_eq!(checkpoints.len(), 1, "{logged}");
+    assert!(
+        checkpoints[0].starts_with("sharp checkpoint: wrote ")
+            && !checkpoints[0].contains("wrote 0 pages")
+            && checkpoints[0].contains(", 0 left dirty; "),
+        "{logged}"
+    );
+}

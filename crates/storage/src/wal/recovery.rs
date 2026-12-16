@@ -35,6 +35,12 @@ pub(crate) fn recover(bpm: &Arc<BufferPoolManager>) -> Result<()> {
             in_log.end(),
         )));
     }
+    log::info!(
+        "the log holds {}..{}, redo from {}",
+        in_log.start(),
+        in_log.end(),
+        checkpoint.redo_lsn
+    );
     let (dirty, att, next_tid) = analyze(bpm, &checkpoint)?;
     redo(bpm, checkpoint.redo_lsn, dirty)?;
     finish_transactions(bpm, att, next_tid)?;
@@ -101,7 +107,9 @@ fn analyze(
 fn redo(bpm: &BufferPoolManager, redo_lsn: Lsn, mut dirty: HashMap<PageId, Lsn>) -> Result<()> {
     let mut started = HashSet::new();
     let mut scan = bpm.log().scan(redo_lsn);
+    let mut records = 0;
     while let Some(record) = scan.next_record()? {
+        records += 1;
         let Some(changes) = record.page_changes()? else {
             continue;
         };
@@ -122,6 +130,10 @@ fn redo(bpm: &BufferPoolManager, redo_lsn: Lsn, mut dirty: HashMap<PageId, Lsn>)
             bpm.discard_page(page_id)?;
         }
     }
+    log::info!(
+        "redo read {records} records in {redo_lsn}..{}",
+        bpm.log().durable_end()
+    );
     Ok(())
 }
 
@@ -132,17 +144,24 @@ fn finish_transactions(bpm: &Arc<BufferPoolManager>, att: Att, next_tid: TxnId) 
     let entries = att.entries();
     // Their records chain onto the ones analysis found.
     bpm.log().restore(att, next_tid);
+    let mut committed = 0;
     let mut losers = Vec::new();
     // In Tid order: a truncate is newer than every transaction that wrote
     // the storage it frees, so their stamps come first. Runtime frees are
     // logged in commit order for the same reason.
     for (tid, entry) in entries {
         match txn_log::resume(tid, &entry, Arc::clone(bpm)) {
-            Resumed::Committed(txn, last_lsn) => txn_log::complete(txn, last_lsn)?,
+            Resumed::Committed(txn, last_lsn) => {
+                txn_log::complete(txn, last_lsn)?;
+                committed += 1;
+            }
             Resumed::Aborting(txn, last_lsn) => losers.push((txn, last_lsn)),
         }
     }
-    undo::undo_losers(losers)
+    let undone = losers.len();
+    undo::undo_losers(losers)?;
+    log::info!("finished {committed} committed and undid {undone} uncommitted transactions");
+    Ok(())
 }
 
 #[cfg(test)]
