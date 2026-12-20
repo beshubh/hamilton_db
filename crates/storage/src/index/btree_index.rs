@@ -604,6 +604,12 @@ impl IndexTrait for BtreeIndex {
             .retired(self.header_page_id(), key.data(), locator);
     }
 
+    fn has_entry(&self, key: &Tuple, locator: &RowLocator) -> Result<bool> {
+        self.check_locator(locator);
+        self.tree
+            .contains(&self.tree.comparator().entry(key.data(), locator))
+    }
+
     fn scan_key(&self, key: &Tuple, result: &mut Vec<RowLocator>) -> Result<()> {
         // `scan` from and to `key`, without copying it into the bounds.
         let cmp = self.tree.comparator();

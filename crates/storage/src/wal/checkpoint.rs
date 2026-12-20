@@ -97,7 +97,8 @@ impl Checkpoint {
     /// rec_lsn: u64)*, att`, all little-endian, the transaction table as
     /// `Att::encode` lays it out.
     fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(HEAD + self.dirty.len() * DIRTY_ENTRY);
+        let sweep_len = self.sweep.as_ref().map_or(0, Vec::len);
+        let mut bytes = Vec::with_capacity(HEAD + self.dirty.len() * DIRTY_ENTRY + sweep_len);
         bytes.extend_from_slice(&self.start_lsn.to_le_bytes());
         bytes.extend_from_slice(&self.redo_lsn.to_le_bytes());
         bytes.extend_from_slice(&self.next_tid.to_le_bytes());

@@ -15,7 +15,6 @@ use common::{INVALID_LSN, Lsn, PageId, Rid, TXN_UNCOMMITTED_BIT, TxnId};
 use crate::buffer::buffer_pool_manager::BufferPoolManager;
 use crate::error::{Result, StorageError};
 use crate::index::btree_index::BtreeIndex;
-use crate::sweep::Candidate;
 use crate::table::table_heap;
 use crate::table::table_page::TablePage;
 use crate::wal::mtr::Logged;
@@ -355,17 +354,17 @@ impl TxnLog<Running> {
         self.state.logged.store(true, Ordering::Relaxed);
     }
 
-    /// Logs the index entries `retired` as this transaction's, so that the
-    /// sweep after a crash checks them even if no checkpoint saved them. The
-    /// commit that follows makes them durable; an abort leaves them in the
-    /// log, where they cost the next sweep one lookup each.
-    pub(crate) fn retired(&self, retired: &[Candidate]) {
+    /// Logs the already-encoded index entries `retired` as this transaction's,
+    /// so that the sweep after a crash checks them even if no checkpoint saved
+    /// them. The commit that follows makes them durable; an abort leaves them
+    /// in the log, where they cost the next sweep one lookup each.
+    pub(crate) fn retired(&self, retired: &[u8]) {
         if retired.is_empty() {
             return;
         }
         self.note_logged();
         self.append_with(Kind::Retired, |body| {
-            retired.iter().for_each(|entry| entry.save(body));
+            body.extend_from_slice(retired);
         });
     }
 
@@ -589,6 +588,10 @@ pub(crate) fn free_storage(
     let mtr = bpm.mtr(by);
     for page_id in pages {
         mtr.free_page(page_id);
+    }
+    mtr.commit();
+    if !trees.is_empty() {
+        bpm.sweep().drop_headers(trees);
     }
     Ok(())
 }

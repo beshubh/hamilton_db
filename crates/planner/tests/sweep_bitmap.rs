@@ -496,6 +496,65 @@ fn the_space_a_targeted_sweep_frees_takes_new_rows() {
     );
 }
 
+#[test]
+fn a_targeted_sweep_clears_the_sweep_state() {
+    let fs = CrashFs::new();
+    let mut db = with_tables(&fs);
+    let (older, loser) = workload(&mut db, 7);
+    let image = fs.crash_now();
+    drop((loser, older, db));
+
+    let db = Db::open(&image);
+    assert!(!db.scope().full);
+    assert!(db.scope().entries > 0);
+    db.sweep();
+    assert_eq!(
+        db.scope(),
+        SweepScope::default(),
+        "targeted sweep left stale state behind"
+    );
+}
+
+#[test]
+fn a_full_sweep_clears_stale_pages_and_entries() {
+    let fs = CrashFs::new();
+    let mut db = with_tables(&fs);
+    let (older, loser) = workload(&mut db, 11);
+    let image = fs.crash_now();
+    drop((loser, older, db));
+
+    let db = Db::open(&image);
+    db.storage.bpm.sweep().require_full();
+    db.sweep();
+    assert_eq!(
+        db.scope(),
+        SweepScope::default(),
+        "full sweep left stale pages or entries behind"
+    );
+}
+
+#[test]
+fn dropping_an_index_prunes_its_retired_entries() {
+    let fs = CrashFs::new();
+    let mut db = with_tables(&fs);
+    db.ok("CREATE INDEX t_pad ON t (pad)");
+    db.ok("BEGIN");
+    db.ok("UPDATE t SET pad = 'rolled back' WHERE id < 20");
+    db.ok("ROLLBACK");
+    assert!(
+        db.scope().entries > 0,
+        "rollback should have recorded entries"
+    );
+
+    db.ok("DROP INDEX t_pad");
+    db.engine.transaction_manager().drain_garbage().unwrap();
+    assert_eq!(
+        db.scope().entries,
+        0,
+        "dropped index left retired entries in SweepState"
+    );
+}
+
 fn rows(db: &mut Db, sql: &str) -> Vec<Vec<Value>> {
     match db.ok(sql) {
         Output::Rows { rows, .. } => rows,

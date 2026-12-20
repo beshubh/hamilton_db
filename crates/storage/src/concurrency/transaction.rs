@@ -51,7 +51,7 @@ use crate::concurrency::watermark::Watermark;
 use crate::error::{Result, StorageError};
 use crate::index::btree_index::BtreeIndex;
 use crate::index::{Index, IndexMetadata, IndexTrait, LocatorKind, RowLocator};
-use crate::sweep::Candidate;
+use crate::sweep;
 use crate::table::table_heap::TableHeap;
 use crate::table::table_iterator::{TableIterator, TableRow};
 use crate::table::table_page::TupleMeta;
@@ -63,14 +63,6 @@ use crate::wal::{Logged, Mtr, MtrPage, NoUnwind, PageOp, fatal, undo};
 /// enough that one record is nothing beside the writes that retired them,
 /// large enough that a row change with a few indexes logs one record.
 const RETIRED_RECORD_BYTES: usize = 8 << 10;
-
-/// The retired entries a transaction has not logged yet, with the bytes
-/// their record will take.
-#[derive(Default)]
-struct Noted {
-    entries: Vec<Candidate>,
-    bytes: usize,
-}
 
 /// What an ended transaction leaves for garbage collection: the tuples it
 /// left deleted and the index entries it retired. `built` holds the entries
@@ -153,8 +145,9 @@ pub struct Transaction {
     found: Mutex<Vec<TableEntry>>,
     /// The index entries this transaction's writes left behind.
     retired: Mutex<Vec<TableEntry>>,
-    /// Those of them not yet logged; see `note_retired`.
-    noted: Mutex<Noted>,
+    /// Those of them not yet logged, already encoded for a `Retired` record;
+    /// see `note_retired`.
+    noted: Mutex<Vec<u8>>,
     /// The index entries `build_index` added.
     built: Mutex<Vec<TableEntry>>,
     /// See `on_end`.
@@ -197,7 +190,7 @@ impl Transaction {
             entry_lock,
             found: Mutex::new(Vec::new()),
             retired: Mutex::new(Vec::new()),
-            noted: Mutex::new(Noted::default()),
+            noted: Mutex::new(Vec::new()),
             built: Mutex::new(Vec::new()),
             on_end: Mutex::new(Vec::new()),
             released: Mutex::new(Vec::new()),
@@ -467,13 +460,11 @@ impl Transaction {
         locator: &RowLocator,
     ) {
         index.note_retired(key, locator);
-        let candidate = Candidate::new(index.header_page_id(), key.data(), locator);
         let mut noted = self.noted.lock();
-        noted.bytes += candidate.saved_len();
-        noted.entries.push(candidate);
-        if noted.bytes >= RETIRED_RECORD_BYTES {
-            log.retired(&noted.entries);
-            *noted = Noted::default();
+        sweep::encode_candidate(&mut noted, index.header_page_id(), key.data(), locator);
+        if noted.len() >= RETIRED_RECORD_BYTES {
+            log.retired(&noted);
+            noted.clear();
         }
     }
 
@@ -638,7 +629,7 @@ impl Transaction {
     ) -> Option<TxnLog<txn_log::Committed>> {
         self.found.lock().clear();
         // Before the `Commit`, which makes them durable.
-        log.retired(&mem::take(&mut *self.noted.lock()).entries);
+        log.retired(&mem::take(&mut *self.noted.lock()));
         garbage.entries.append(&mut self.retired.lock());
         garbage.built.append(&mut self.built.lock());
         let Some(log) = log.commit() else {
@@ -685,7 +676,7 @@ impl Transaction {
         // Nothing this transaction retired is garbage: the rollback below
         // puts back the versions that needed those entries. The ones
         // already logged cost the next sweep after a crash a lookup each.
-        *self.noted.lock() = Noted::default();
+        self.noted.lock().clear();
         let inserted: HashSet<Rid, IntKeys> = match undo::rollback(log) {
             Ok(inserted) => inserted.into_iter().collect(),
             Err(e) => fatal(format_args!(

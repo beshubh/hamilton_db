@@ -536,9 +536,8 @@ pub fn reclaim_at(bpm: &Arc<BufferPoolManager>, rid: Rid, watermark: TxnId) -> R
 }
 
 /// The tuples `reclaim_at` would reclaim on the page at `page_id`, in slot
-/// order, and whether the page may still hold others afterwards. An empty
-/// list and `false` for a page that is not a table page: the sweep's flag
-/// may name a page that was freed and made something else since.
+/// order. Empty for a page that is not a table page, such as one that was
+/// freed since the flag was saved.
 pub fn reclaimable_on(
     bpm: &Arc<BufferPoolManager>,
     page_id: PageId,

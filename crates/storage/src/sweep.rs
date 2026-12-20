@@ -133,12 +133,17 @@ impl SweepState {
     /// Called inside the mtr that leaves the tuple deleted, under the
     /// page's write latch.
     pub(crate) fn flag(&self, page_id: PageId) {
+        if self.needs_full() {
+            return;
+        }
         let mut pages = self.pages.lock();
-        if pages.len() >= MAX_PAGES {
-            // Dropped, not kept half: what is left would read as the whole
-            // truth. Every open from here sweeps whole until one has.
-            self.require_full();
+        if self.needs_full() {
+            return;
+        }
+        if pages.len() >= MAX_PAGES && !pages.contains(&page_id) {
+            self.full.store(true, Ordering::Release);
             pages.clear();
+            *self.entries.lock() = Measured::default();
             return;
         }
         pages.insert(page_id);
@@ -155,6 +160,9 @@ impl SweepState {
     /// `header`, is retired: garbage once no version a reader may see needs
     /// it.
     pub(crate) fn retired(&self, header: PageId, key: &[u8], locator: &RowLocator) {
+        if self.needs_full() {
+            return;
+        }
         self.note(Candidate::new(header, key, locator));
     }
 
@@ -162,11 +170,21 @@ impl SweepState {
     /// as the writer retired it or as a `Retired` record in the log named
     /// it.
     pub(crate) fn note(&self, candidate: Candidate) {
+        if self.needs_full() {
+            return;
+        }
         let mut entries = self.entries.lock();
-        if entries.bytes >= MAX_ENTRY_BYTES {
-            self.require_full();
-            entries.held.clear();
-            entries.bytes = 0;
+        if self.needs_full() {
+            return;
+        }
+        if entries.bytes >= MAX_ENTRY_BYTES && !entries.held.contains(&candidate) {
+            self.full.store(true, Ordering::Release);
+            *entries = Measured::default();
+            drop(entries);
+            let mut pages = self.pages.lock();
+            if self.needs_full() {
+                pages.clear();
+            }
             return;
         }
         let len = candidate.saved_len();
@@ -192,6 +210,25 @@ impl SweepState {
         }
     }
 
+    /// Drops every candidate belonging to a tree whose header page is in
+    /// `headers`, once that tree's free has been logged.
+    pub(crate) fn drop_headers(&self, headers: &[PageId]) {
+        let mut entries = self.entries.lock();
+        if entries.held.is_empty() {
+            return;
+        }
+        let mut removed = 0;
+        entries.held.retain(|entry| {
+            if headers.contains(&entry.header) {
+                removed += entry.saved_len();
+                false
+            } else {
+                true
+            }
+        });
+        entries.bytes -= removed;
+    }
+
     /// Whether only a sweep of every page and entry finds all the garbage.
     pub fn needs_full(&self) -> bool {
         self.full.load(Ordering::Acquire)
@@ -200,24 +237,36 @@ impl SweepState {
     /// Says that only a whole sweep finds all the garbage: for an open
     /// whose saved state is missing or too large to have been saved.
     pub fn require_full(&self) {
+        let (mut pages, mut entries) = (self.pages.lock(), self.entries.lock());
         self.full.store(true, Ordering::Release);
+        pages.clear();
+        *entries = Measured::default();
     }
 
     /// How much the sweep must look at now.
     pub fn scope(&self) -> SweepScope {
+        let (pages, entries) = (self.pages.lock(), self.entries.lock());
         SweepScope {
             full: self.needs_full(),
-            pages: self.pages.lock().len(),
-            entries: self.entries.lock().held.len(),
+            pages: pages.len(),
+            entries: entries.held.len(),
         }
     }
 
     /// What the sweep must look at now.
     pub fn work(&self) -> SweepWork {
+        let (pages, entries) = (self.pages.lock(), self.entries.lock());
+        if self.needs_full() {
+            return SweepWork {
+                full: true,
+                pages: Vec::new(),
+                entries: Vec::new(),
+            };
+        }
         SweepWork {
-            full: self.needs_full(),
-            pages: self.pages.lock().iter().copied().collect(),
-            entries: self.entries.lock().held.iter().cloned().collect(),
+            full: false,
+            pages: pages.iter().copied().collect(),
+            entries: entries.held.iter().cloned().collect(),
         }
     }
 
@@ -225,18 +274,18 @@ impl SweepState {
     /// garbage itself and left the marker that says so (`Storage::close`).
     /// What is left is needed by a live row, which a restart keeps.
     pub(crate) fn collected(&self) {
-        self.pages.lock().clear();
-        *self.entries.lock() = Measured::default();
+        let (mut pages, mut entries) = (self.pages.lock(), self.entries.lock());
+        pages.clear();
+        *entries = Measured::default();
         self.full.store(false, Ordering::Release);
     }
 
-    /// For a sweep that has just collected everything `work` gave it: a
-    /// whole sweep leaves nothing that needs another. The entries it kept
-    /// stay recorded, because what keeps them is a live row.
-    pub fn swept(&self, work: &SweepWork) {
-        if work.full {
-            self.full.store(false, Ordering::Release);
-        }
+    /// For a startup sweep that has just finished with no transactions
+    /// running: every dead tuple and entry has been logged as removed, and
+    /// anything kept belongs to a live committed row that a later write will
+    /// record again if it retires it.
+    pub fn swept(&self, _work: &SweepWork) {
+        self.collected();
     }
 
     /// The state as a checkpoint saves it, or as the whole-sweep flag alone
@@ -340,13 +389,40 @@ impl Candidate {
     }
 }
 
+/// Encodes a retired entry in the same layout as `Candidate::save`, without
+/// allocating an intermediate `Candidate`.
+pub(crate) fn encode_candidate(
+    bytes: &mut Vec<u8>,
+    header: PageId,
+    key: &[u8],
+    locator: &RowLocator,
+) {
+    bytes.extend_from_slice(&header.to_le_bytes());
+    put_bytes(bytes, key);
+    match locator {
+        RowLocator::Rid(rid) => {
+            bytes.push(0);
+            bytes.extend_from_slice(&rid.page_id.to_le_bytes());
+            bytes.extend_from_slice(&rid.slot.to_le_bytes());
+        }
+        RowLocator::PrimaryKey(pk) => {
+            bytes.push(1);
+            put_bytes(bytes, pk.data());
+        }
+    }
+}
+
 /// The candidates a `Retired` record's body holds, as `Candidate::save`
 /// wrote them one after another.
 pub(crate) fn logged(body: &[u8]) -> Result<Vec<Candidate>> {
     let mut r = Reader(body);
     let mut candidates = Vec::new();
     while !r.0.is_empty() {
-        candidates.push(Candidate::load(&mut r)?);
+        let candidate = Candidate::load(&mut r).map_err(|e| match e {
+            StorageError::CorruptMetadata(msg) => StorageError::CorruptLog(msg),
+            other => other,
+        })?;
+        candidates.push(candidate);
     }
     Ok(candidates)
 }

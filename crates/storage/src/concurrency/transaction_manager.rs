@@ -485,15 +485,12 @@ impl Shared {
     }
 
     /// `remove_entry` for an entry the index may not even hold, which the
-    /// sweep's state can name: one a crash interrupted the removal of, one
-    /// an abort put back in use, or one logged for a tree whose header page
-    /// another tree has since taken. Whether a version needs an entry is
-    /// only asked about entries that are there.
+    /// sweep's state can name: one already removed before a crash, or one an
+    /// abort put back in use. Whether a version needs an entry is only asked
+    /// about entries that are there.
     fn remove_entry_if_there(&self, entry: &TableEntry, watermark: TxnId) -> Result<bool> {
         let _entries = self.entry_lock.write();
-        let mut found = Vec::new();
-        entry.index.scan_key(&entry.key, &mut found)?;
-        if !found.contains(&entry.locator) {
+        if !entry.index.has_entry(&entry.key, &entry.locator)? {
             return Ok(false);
         }
         if entry.is_needed(watermark, &self.undo)? {

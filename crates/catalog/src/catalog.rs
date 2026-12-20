@@ -1050,6 +1050,7 @@ impl Catalog {
     /// until it really leaves its tree, so garbage collection keeping it
     /// does not lose it.
     pub fn sweep(&self, tm: &TransactionManager, batch: usize) -> Result<Swept> {
+        debug_assert_eq!(tm.watermark(), tm.next_tid(), "a transaction is running");
         let state = self.bpm.sweep();
         let work = state.work();
         if work.full {

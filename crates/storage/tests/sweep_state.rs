@@ -16,6 +16,7 @@ use common::{Column, DataType, IndexKind, PageId, Rid, Schema, Tuple, Value};
 use crash_fs::{CrashFs, Lost};
 use storage::Storage;
 use storage::buffer::buffer_pool_manager::BufferPoolManager;
+use storage::buffer::traced_buffer_pool_manager::PageAccess;
 use storage::concurrency::index_versions::IndexedTable;
 use storage::concurrency::transaction_manager::TransactionManager;
 use storage::index::btree_index::BtreeIndex;
@@ -355,5 +356,97 @@ fn a_rollback_logs_none_of_the_entries_it_retired() {
     assert!(
         !work.entries.iter().any(|entry| entry.key == key.data()),
         "{work:?}"
+    );
+}
+
+#[test]
+fn when_full_is_set_flag_and_note_do_not_accumulate() {
+    let fs = CrashFs::new();
+    let db = indexed(&fs);
+    let (key, pk) = (
+        name_key("a row"),
+        Tuple::encode(&id_schema(), &[Value::Int(1)]).unwrap(),
+    );
+    let locator = RowLocator::PrimaryKey(pk.clone());
+    let txn = db.tm.begin();
+    let rid = txn
+        .insert(&db.table.heap, &schema(), &row(1, "a row"))
+        .unwrap();
+    txn.insert_entry(&db.table, &db.pkey, &pk, &RowLocator::Rid(rid), rid)
+        .unwrap();
+    txn.insert_entry(&db.table, &db.by_name, &key, &locator, rid)
+        .unwrap();
+    db.tm.commit(&txn).unwrap();
+
+    db.storage.bpm.sweep().require_full();
+
+    let txn = db.tm.begin();
+    txn.delete(&db.table.heap, rid).unwrap();
+    txn.retire_entry(&db.table, &db.by_name, &key, &locator)
+        .unwrap();
+    db.tm.commit(&txn).unwrap();
+
+    let got = scope(&db.storage);
+    assert!(got.full, "{got:?}");
+    assert_eq!(
+        got.pages, 0,
+        "flagged pages accumulated while full: {got:?}"
+    );
+    assert_eq!(
+        got.entries, 0,
+        "retired entries accumulated while full: {got:?}"
+    );
+}
+
+#[test]
+fn sweep_entry_does_a_point_lookup_not_a_key_scan() {
+    let fs = CrashFs::new();
+    let db = indexed(&fs);
+    let key = name_key("same");
+    let txn = db.tm.begin();
+    for id in 0..1500 {
+        let pk = Tuple::encode(&id_schema(), &[Value::Int(id)]).unwrap();
+        let rid = txn
+            .insert(&db.table.heap, &schema(), &row(id, "same"))
+            .unwrap();
+        txn.insert_entry(&db.table, &db.pkey, &pk, &RowLocator::Rid(rid), rid)
+            .unwrap();
+        txn.insert_entry(
+            &db.table,
+            &db.by_name,
+            &key,
+            &RowLocator::PrimaryKey(pk),
+            rid,
+        )
+        .unwrap();
+    }
+    db.tm.commit(&txn).unwrap();
+
+    let Index::BtreeIndex(btree) = &*db.by_name;
+    let total_pages = btree.tree().page_ids().unwrap().len();
+    assert!(
+        total_pages >= 10,
+        "need a multi-leaf tree to distinguish point lookup from key scan, got {total_pages} pages"
+    );
+
+    let missing_pk = Tuple::encode(&id_schema(), &[Value::Int(999_999)]).unwrap();
+    let missing_locator = RowLocator::PrimaryKey(missing_pk);
+    let traced = btree.tree().bpm();
+    traced.start_tracing();
+    let removed = db
+        .tm
+        .sweep_entry(&db.table, &db.by_name, &key, &missing_locator)
+        .unwrap();
+    traced.stop_tracing();
+    assert!(!removed);
+
+    let reads = traced
+        .take_trace()
+        .into_iter()
+        .filter(|access| matches!(access, PageAccess::Read(_)))
+        .count();
+    assert!(
+        reads <= 5,
+        "sweep_entry read {reads} of {total_pages} B+ tree pages for one lookup"
     );
 }

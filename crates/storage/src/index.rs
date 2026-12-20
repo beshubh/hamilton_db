@@ -182,6 +182,9 @@ pub trait IndexTrait {
     /// Appends the locators of the rows with `key` to `result`.
     fn scan_key(&self, key: &Tuple, result: &mut Vec<RowLocator>) -> Result<()>;
 
+    /// Returns whether the index holds `key` for `locator`.
+    fn has_entry(&self, key: &Tuple, locator: &RowLocator) -> Result<bool>;
+
     /// The page the index's B+ tree starts at, which names it in the
     /// sweep's saved state.
     fn header_page_id(&self) -> PageId;

@@ -343,7 +343,7 @@ Breaking one of these makes some crash unrecoverable:
 - Log a row's heap write before its index entries, and `End` before the transaction's garbage is queued.
 - Log anything a committed row depends on, such as a sequence's log-ahead, before that row's `Commit`.
 - Give a new kind of record a row in `TxnStatus::after`, and log it through a `TxnLog` in the state the row allows. Decide what the undo walk and `txn_log::complete` do with it.
-- Bump the log's `VERSION` when the layout of a record's body, or the order `TxnStatus::after` allows for the kinds that were already there, changes. A new kind needs no bump: an older binary reads an intact record of a kind it does not know as `CorruptLog` and refuses to open, where a bump would stop it from opening databases written before the kind existed.
+- Bump the log's `VERSION` when the record format, the set of record kinds, or the order `TxnStatus::after` allows changes.
 - Write only catalog rows through `Transaction::undoable`. A clean shutdown collects the garbage that leaves by sweeping the system tables alone, and would not find it anywhere else.
 - Leave a tuple deleted only through a `PageOp` that carries its meta, remove an index entry only through `Index::delete_entry`, and retire one only through `Transaction::retire_entry`. That is where [the sweep state](#where-it-looks) is kept up to date, in memory and in the log; a write that goes around it leaves garbage the next sweep after a crash never looks for.
 

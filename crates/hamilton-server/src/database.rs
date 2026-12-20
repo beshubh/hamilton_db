@@ -68,7 +68,7 @@ impl Database {
                 let swept = catalog.sweep(root.transaction_manager(), SWEEP_BATCH)?;
                 match scope.full {
                     true => log::info!(
-                        "swept every page of the database: it saved no state to sweep by"
+                        "swept every page of the database: the saved sweep state was missing or past its cap"
                     ),
                     false => log::info!(
                         "swept {} of the database's {} pages and {} retired index entries",
