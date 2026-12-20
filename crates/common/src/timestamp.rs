@@ -105,7 +105,13 @@ pub(crate) fn format(micros: i64, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 }
 
 /// Shows a timestamp as `YYYY-MM-DD HH:MM:SS.mmm+00`, always the same width.
-pub struct Millis(pub i64);
+pub struct Millis(i64);
+
+impl Millis {
+    pub fn from_micros(micros: i64) -> Self {
+        Self(micros)
+    }
+}
 
 impl fmt::Display for Millis {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -276,7 +282,7 @@ mod tests {
 
     #[test]
     fn millis_are_always_three_digits() {
-        let shown = |text| Millis(parse(text).unwrap()).to_string();
+        let shown = |text| Millis::from_micros(parse(text).unwrap()).to_string();
         assert_eq!(shown("2026-11-02 10:51:00"), "2026-11-02 10:51:00.000+00");
         assert_eq!(
             shown("2026-11-02 10:51:00.0509"),

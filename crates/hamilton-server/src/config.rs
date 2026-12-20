@@ -9,13 +9,15 @@ use anyhow::{Context, anyhow, bail};
 use serde::Deserialize;
 use serde::de::{self, Unexpected};
 
+use crate::logging::Filter;
 use crate::{DEFAULT_PORT, Options};
 
 pub const USAGE: &str = "\
 usage: hamilton-server [--config FILE] [--host HOST] [--port PORT]
-                       [--pool-size FRAMES] [--log-segment-size SIZE]
-                       [--wal-min-size SIZE] [--wal-max-size SIZE]
-                       [--wal-max-spares N] [--no-recycle-log] [DATABASE]
+                       [--pool-size FRAMES] [--log-level FILTER]
+                       [--log-segment-size SIZE] [--wal-min-size SIZE]
+                       [--wal-max-size SIZE] [--wal-max-spares N]
+                       [--no-recycle-log] [DATABASE]
 
 Serves the database in DATABASE (default hamilton.db, created if missing)
 over the Postgres wire protocol until Ctrl-C or SIGTERM.
@@ -28,6 +30,9 @@ over the Postgres wire protocol until Ctrl-C or SIGTERM.
   --port PORT                port to listen on (default 6942; 0 picks a free one)
   --pool-size FRAMES         4 KiB pages the buffer pool holds (default 16384,
                              at least 64)
+  --log-level FILTER         stderr log filter: off, error, warn (default),
+                             info, debug, trace, or target=level directives
+                             (overrides HAMILTON_LOG and hamilton.toml)
   --log-segment-size SIZE    log growth that starts a new log segment
                              (default 64MiB, at least 64KiB)
   --wal-min-size SIZE        retired segments are kept to be written over up
@@ -46,8 +51,8 @@ over the Postgres wire protocol until Ctrl-C or SIGTERM.
 A SIZE is a number of bytes or one with a binary unit: 512KiB, 64MiB, 1GiB.
 K, M and G work too, and KB, MB and GB mean KiB, MiB and GiB.
 
-Set HAMILTON_LOG to off, error, warn (the default), info, debug or trace to
-choose what is logged to stderr.";
+HAMILTON_LOG accepts the same FILTER syntax as --log-level and overrides
+hamilton.toml (RUST_LOG is ignored).";
 
 const DEFAULT_DATABASE: &str = "hamilton.db";
 
@@ -61,6 +66,7 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub database: PathBuf,
+    pub log_level: Filter,
     pub options: Options,
 }
 
@@ -72,6 +78,7 @@ struct Layer {
     host: Option<String>,
     port: Option<u16>,
     database: Option<PathBuf>,
+    log_level: Option<String>,
     pool_size: Option<usize>,
     log_segment_size: Option<Size>,
     wal_min_size: Option<Size>,
@@ -101,6 +108,7 @@ impl Flags {
                 "--host" => l.host = Some(value(args, flag)?),
                 "--port" => l.port = Some(value(args, flag)?),
                 "--pool-size" => l.pool_size = Some(value(args, flag)?),
+                "--log-level" => l.log_level = Some(value(args, flag)?),
                 "--log-segment-size" => l.log_segment_size = Some(value(args, flag)?),
                 "--wal-min-size" => l.wal_min_size = Some(value(args, flag)?),
                 "--wal-max-size" => l.wal_max_size = Some(value(args, flag)?),
@@ -136,6 +144,16 @@ impl Flags {
     /// Lays these flags over the config file's text and the defaults, and
     /// checks the result.
     pub fn resolve(self, config_file: Option<&str>) -> anyhow::Result<Config> {
+        self.resolve_with_env(config_file, None)
+    }
+
+    /// Like [`resolve`](Self::resolve), laying `env_log` (`HAMILTON_LOG`)
+    /// between the config file and `--log-level`.
+    pub fn resolve_with_env(
+        self,
+        config_file: Option<&str>,
+        env_log: Option<&str>,
+    ) -> anyhow::Result<Config> {
         let file: Layer = match config_file {
             Some(text) => toml::from_str(text)?,
             None => Layer::default(),
@@ -144,6 +162,15 @@ impl Flags {
         let d = Options::default();
         let size = |flag: Option<Size>, file: Option<Size>, default| {
             flag.or(file).map_or(default, |s| s.0)
+        };
+        let log_level = match flags
+            .log_level
+            .as_deref()
+            .or(env_log)
+            .or(file.log_level.as_deref())
+        {
+            Some(spec) => spec.parse().map_err(|err| anyhow!("{err}"))?,
+            None => Filter::default(),
         };
         let config = Config {
             host: flags
@@ -155,6 +182,7 @@ impl Flags {
                 .database
                 .or(file.database)
                 .unwrap_or_else(|| DEFAULT_DATABASE.into()),
+            log_level,
             options: Options {
                 pool_size: flags.pool_size.or(file.pool_size).unwrap_or(d.pool_size),
                 log_segment_size: size(

@@ -140,7 +140,7 @@ fn a_sequence_logging_ahead_is_logged_at_debug() {
     let dir = TempDir::new().unwrap();
     let server = Server::start(dir.path(), Some("debug"));
     insert(&server);
-    let logged = server.crash();
+    let logged = server.shut_down();
     assert!(
         logged.lines().filter_map(parse).any(|line| line
             == (
@@ -160,8 +160,12 @@ fn only_a_failed_connection_is_logged_without_hamilton_log() {
     assert_eq!(server.startup.lines().count(), 1, "{}", server.startup);
     insert(&server);
     send_garbage(&server);
-    let logged = server.crash();
-    let lines: Vec<_> = logged.lines().map(parse).collect();
+    let logged = server.shut_down();
+    let lines: Vec<_> = logged
+        .lines()
+        .filter(|line| !line.starts_with("hamilton-server: "))
+        .map(parse)
+        .collect();
     assert_eq!(
         lines,
         [Some((
@@ -181,7 +185,8 @@ fn off_logs_nothing() {
     assert_eq!(server.startup.lines().count(), 1, "{}", server.startup);
     insert(&server);
     send_garbage(&server);
-    assert_eq!(server.crash(), "");
+    let logged = server.shut_down();
+    assert_eq!(logged, "hamilton-server: shut down\n");
 }
 
 #[test]

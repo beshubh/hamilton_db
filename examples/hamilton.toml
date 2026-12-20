@@ -8,6 +8,7 @@
 host = "127.0.0.1"
 port = 6942               # 0 picks a free port
 # database = "hamilton.db"  # relative to the server's working directory
+log_level = "warn"        # off, error, warn, info, debug, trace, or target=level directives
 
 pool_size = 16384         # 4 KiB frames in the buffer pool, at least 64
 

@@ -6,6 +6,7 @@ pub mod config;
 mod connection;
 pub mod database;
 mod extended;
+pub mod logging;
 mod server;
 
 pub use database::{Database, Options, Session};
