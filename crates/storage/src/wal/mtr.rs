@@ -287,8 +287,7 @@ impl<'a> Mtr<'a> {
                     Err(e) => {
                         // The free is logged; a checkpoint must not save a
                         // directory that still lists the page.
-                        eprintln!("hamilton: cannot delete page {page_id}, freed at {lsn}: {e}");
-                        std::process::abort()
+                        fatal!("cannot delete page {page_id}, freed at {lsn}: {e}")
                     }
                     Ok(()) => break,
                 }
@@ -309,10 +308,10 @@ impl<'a> Mtr<'a> {
         let mut record = RECORD.take();
         record.begin(self.by.kind(), self.by.tid());
         match self.by {
-            Logged::Txn(txn) if undo.is_empty() => fatal(format_args!(
+            Logged::Txn(txn) if undo.is_empty() => fatal!(
                 "transaction {} changed a page with nothing to undo it",
                 txn.tid()
-            )),
+            ),
             Logged::Txn(_) => record.body().extend_from_slice(undo),
             Logged::Clr { undo_next, .. } => {
                 record.body().extend_from_slice(&undo_next.to_le_bytes())
@@ -350,7 +349,7 @@ impl<'a> Mtr<'a> {
         }
         // Unwinding would release latches on pages the log never got, and the
         // server catches panics, so they could reach disk.
-        appended.unwrap_or_else(|e| fatal(format_args!("cannot log a page change: {e}")))
+        appended.unwrap_or_else(|e| fatal!("cannot log a page change: {e}"))
     }
 }
 
@@ -391,12 +390,11 @@ fn check_redo(changed: &[Changed], ops: &[u8]) {
         }
         let result = logged.apply(&mut redone);
         if result.is_err() || redone.0 != *page.guard.get_data() {
-            eprintln!(
-                "hamilton: redo of the ops on page {} would not give the page they made: {result:?}, {:?}",
+            fatal!(
+                "redo of the ops on page {} would not give the page they made: {result:?}, {:?}",
                 page.guard.page_id(),
                 logged.iter().collect::<Vec<_>>(),
             );
-            std::process::abort();
         }
     }
 }
@@ -407,8 +405,7 @@ impl Drop for Mtr<'_> {
         if std::thread::panicking() && !(state.changed.is_empty() && state.frees.is_empty()) {
             // The panic may have stopped a change halfway; logging it would
             // make that durable. Recovery redoes whole mtrs only.
-            eprintln!("hamilton: panicked in the middle of a page change");
-            std::process::abort();
+            fatal!("panicked in the middle of a page change");
         }
         self.finish();
     }

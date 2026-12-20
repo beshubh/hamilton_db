@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use hamilton_server::config::{Config, Flags};
+use hamilton_server::logging::Filter;
 use tempfile::TempDir;
 
 const MIB: u64 = 1 << 20;
@@ -29,6 +30,7 @@ fn assert_defaults(config: &Config) {
     assert_eq!(config.host, "127.0.0.1");
     assert_eq!(config.port, 6942);
     assert_eq!(config.database, Path::new("hamilton.db"));
+    assert_eq!(config.log_level, Filter::default());
     let o = &config.options;
     assert_eq!(o.pool_size, 16384);
     assert_eq!(o.log_segment_size, 64 * MIB);
@@ -56,6 +58,7 @@ fn the_file_sets_every_key() {
         host = "0.0.0.0"
         port = 7000
         database = "/data/app.db"
+        log_level = "info,storage::wal=debug"
         pool_size = 128
         log_segment_size = "1MiB"
         wal_min_size = "2MiB"
@@ -67,6 +70,7 @@ fn the_file_sets_every_key() {
     assert_eq!(config.host, "0.0.0.0");
     assert_eq!(config.port, 7000);
     assert_eq!(config.database, Path::new("/data/app.db"));
+    assert_eq!(config.log_level, "info,storage::wal=debug".parse().unwrap());
     let o = &config.options;
     assert_eq!(o.pool_size, 128);
     assert_eq!(o.log_segment_size, MIB);
@@ -116,6 +120,34 @@ fn a_flag_fixes_a_bad_combination_in_the_file() {
 fn recycle_log_flag_turns_recycling_back_on() {
     let config = resolve(Some("recycle_log = false"), &["--recycle-log"]).unwrap();
     assert!(config.options.recycle_log);
+}
+
+#[test]
+fn log_level_precedence_is_flag_over_env_over_file() {
+    let toml = Some(r#"log_level = "error""#);
+    assert_eq!(
+        flags(&[]).resolve_with_env(toml, None).unwrap().log_level,
+        "error".parse().unwrap()
+    );
+    assert_eq!(
+        flags(&[])
+            .resolve_with_env(toml, Some("info"))
+            .unwrap()
+            .log_level,
+        "info".parse().unwrap()
+    );
+    assert_eq!(
+        flags(&["--log-level", "debug"])
+            .resolve_with_env(toml, Some("info"))
+            .unwrap()
+            .log_level,
+        "debug".parse().unwrap()
+    );
+    assert!(
+        flags(&[])
+            .resolve_with_env(toml, Some("not-a-level"))
+            .is_err()
+    );
 }
 
 #[test]

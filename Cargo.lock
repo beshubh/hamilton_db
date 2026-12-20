@@ -1274,6 +1274,7 @@ dependencies = [
  "crc32c",
  "enum_dispatch",
  "hashlink",
+ "log",
  "parking_lot",
  "smallvec",
  "tempfile",

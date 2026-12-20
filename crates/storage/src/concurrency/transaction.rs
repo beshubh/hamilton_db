@@ -597,10 +597,7 @@ impl Transaction {
             writes.sort_unstable_by_key(|&(rid, _)| rid);
             let deleted = |rid| garbage.tuples.push((Arc::clone(&table.heap), rid));
             if let Err(e) = txn_log::stamp(&log, &writes, deleted) {
-                fatal(format_args!(
-                    "cannot stamp the commit of transaction {}: {e}",
-                    self.tid
-                ));
+                fatal!("cannot stamp the commit of transaction {}: {e}", self.tid);
             }
         }
         Some(log)
@@ -631,10 +628,7 @@ impl Transaction {
         self.retired.lock().clear();
         let inserted: HashSet<Rid, IntKeys> = match undo::rollback(log) {
             Ok(inserted) => inserted.into_iter().collect(),
-            Err(e) => fatal(format_args!(
-                "cannot roll back transaction {}: {e}",
-                self.tid
-            )),
+            Err(e) => fatal!("cannot roll back transaction {}: {e}", self.tid),
         };
         for table in write_set.into_values().filter(|table| !freed(&table.heap)) {
             let tuples = table.rids.into_keys().filter(|rid| inserted.contains(rid));
@@ -848,10 +842,10 @@ fn free_released(
             // Recovery frees it instead. Returning would leave the frees
             // out of commit order, which recovery's stamping relies on.
             if let Err(e) = storage.free(&log) {
-                fatal(format_args!(
+                fatal!(
                     "cannot free the storage transaction {} released: {e}",
                     log.tid()
-                ));
+                );
             }
         }
         log.end();
