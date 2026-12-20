@@ -20,9 +20,14 @@ struct Server {
 
 impl Server {
     fn start(dir: &Path, log: Option<&str>) -> Self {
+        Self::start_with(dir, log, &[])
+    }
+
+    fn start_with(dir: &Path, log: Option<&str>, extra_args: &[&str]) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_hamilton-server"));
         command
             .args(["--port", "0"])
+            .args(extra_args)
             .arg(dir.join("test.db"))
             .stderr(Stdio::piped())
             .env_remove("HAMILTON_LOG");
@@ -125,12 +130,33 @@ fn each_line_names_its_time_thread_level_and_source() {
     assert!(status[0].contains("listening on"), "{logged}");
     assert!(status[1].contains("shut down"), "{logged}");
 
-    for line in &lines {
-        let (thread, level, ..) = parse(line).unwrap_or_else(|| panic!("malformed: {line}"));
-        assert_eq!((thread, level), ("main", "INFO"), "{line}");
+    let parsed: Vec<_> = lines
+        .iter()
+        .map(|line| parse(line).unwrap_or_else(|| panic!("malformed: {line}")))
+        .collect();
+    for &(thread, level, ..) in &parsed {
+        assert_eq!(level, "INFO", "{logged}");
+        assert!(
+            matches!(thread, "main" | "connection-0"),
+            "unexpected thread {thread}: {logged}"
+        );
     }
     assert!(
-        lines.iter().any(|line| line.contains("recovered in")),
+        parsed
+            .iter()
+            .any(|&(t, _, _, msg)| t == "main" && msg.contains("recovered in")),
+        "{logged}"
+    );
+    assert!(
+        parsed
+            .iter()
+            .any(|&(t, _, _, msg)| t == "connection-0" && msg.starts_with("connected from ")),
+        "{logged}"
+    );
+    assert!(
+        parsed
+            .iter()
+            .any(|&(t, _, _, msg)| t == "connection-0" && msg.starts_with("disconnected after ")),
         "{logged}"
     );
 }
@@ -231,6 +257,63 @@ fn recovery_and_checkpoints_are_logged_at_info() {
         checkpoints[0].starts_with("sharp checkpoint: wrote ")
             && !checkpoints[0].contains("wrote 0 pages")
             && checkpoints[0].contains(", 0 left dirty; "),
+        "{logged}"
+    );
+}
+
+#[test]
+fn log_level_flag_supports_target_filters_and_overrides_env() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start_with(
+        dir.path(),
+        Some("info"),
+        &["--log-level", "off,catalog::sequence=debug"],
+    );
+    assert_eq!(server.startup.lines().count(), 1, "{}", server.startup);
+    insert(&server);
+    send_garbage(&server);
+    let logged = server.shut_down();
+    let lines: Vec<_> = logged
+        .lines()
+        .filter(|line| !line.starts_with("hamilton-server: "))
+        .map(parse)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            Some((
+                "connection-0",
+                "DEBUG",
+                "catalog::sequence",
+                "sequence t_id_seq: the row covers values through 33"
+            )),
+            Some((
+                "main",
+                "DEBUG",
+                "catalog::sequence",
+                "sequence t_id_seq: the row covers values through 1"
+            )),
+        ],
+        "{logged}"
+    );
+}
+
+#[test]
+fn unsupported_protocol_is_logged_as_a_warning() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(dir.path(), None);
+    let mut stream = TcpStream::connect(server.addr).unwrap();
+    // Length 8, protocol 2.0 (0x0002_0000).
+    stream.write_all(&8i32.to_be_bytes()).unwrap();
+    stream.write_all(&0x0002_0000i32.to_be_bytes()).unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).unwrap();
+    let logged = server.shut_down();
+    assert!(
+        logged.lines().filter_map(parse).any(|(t, lvl, src, msg)| {
+            (t, lvl, src) == ("connection-0", "WARN", "hamilton_server::connection")
+                && msg.contains("unsupported frontend protocol 2.0")
+        }),
         "{logged}"
     );
 }

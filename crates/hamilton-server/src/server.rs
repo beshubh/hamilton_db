@@ -1,6 +1,7 @@
 //! Accepting connections, each served on a thread of its own, and shutting
 //! down.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::io;
 use std::net::{
@@ -10,6 +11,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use crate::connection;
 use crate::database::Database;
@@ -90,21 +92,35 @@ impl Server {
                         continue;
                     }
                 };
-                let Ok(clone) = stream.try_clone() else {
-                    continue;
+                let clone = match stream.try_clone() {
+                    Ok(clone) => clone,
+                    Err(err) => {
+                        log::error!("cloning socket for connection {id} failed: {err}");
+                        continue;
+                    }
                 };
+                let peer = stream.peer_addr().ok();
                 open.lock().unwrap().insert(id, clone);
                 let (db, open) = (&self.db, &open);
                 let spawned = thread::Builder::new()
                     .name(format!("connection-{id}"))
                     .spawn_scoped(scope, move || {
+                        let started = Instant::now();
+                        match peer {
+                            Some(addr) => log::info!("connected from {addr}"),
+                            None => log::info!("connected"),
+                        }
                         let served =
                             panic::catch_unwind(AssertUnwindSafe(|| connection::serve(db, stream)));
-                        if let Ok(Err(err)) = served
-                            && !is_hang_up(&err)
-                        {
-                            log::warn!("{err}");
+                        match served {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) if is_hang_up(&err) => {}
+                            Ok(Err(err)) => log::warn!("{err}"),
+                            Err(payload) => {
+                                log::error!("connection panicked: {}", panic_message(&*payload));
+                            }
                         }
+                        log::info!("disconnected after {} ms", started.elapsed().as_millis());
                         open.lock().unwrap().remove(&id);
                     });
                 if let Err(err) = spawned {
@@ -130,4 +146,14 @@ fn is_hang_up(err: &io::Error) -> bool {
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::NotConnected
     )
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        msg
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg
+    } else {
+        "unknown panic"
+    }
 }
