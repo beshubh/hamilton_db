@@ -325,12 +325,8 @@ impl<S> TxnLog<S> {
             record.finish();
             self.bpm.log().append(record, |_| {})
         });
-        appended.unwrap_or_else(|e| {
-            fatal(format_args!(
-                "cannot log the {kind:?} of transaction {}: {e}",
-                self.tid
-            ))
-        })
+        appended
+            .unwrap_or_else(|e| fatal!("cannot log the {kind:?} of transaction {}: {e}", self.tid))
     }
 }
 
@@ -365,10 +361,10 @@ impl TxnLog<Running> {
         }
         let lsn = self.append(Kind::Commit);
         if let Err(e) = self.bpm.log().flush_to(lsn) {
-            fatal(format_args!(
+            fatal!(
                 "cannot make the commit of transaction {} durable: {e}",
                 self.tid
-            ));
+            );
         }
         Some(self.step(Committed))
     }

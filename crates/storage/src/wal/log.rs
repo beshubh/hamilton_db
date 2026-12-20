@@ -236,7 +236,7 @@ impl Log {
             let prev_lsn = tail
                 .att
                 .link(record.tid(), record.kind(), lsn)
-                .unwrap_or_else(|e| fatal(format_args!("cannot log a record out of order: {e}")));
+                .unwrap_or_else(|e| fatal!("cannot log a record out of order: {e}"));
             let at = tail.buf.len();
             tail.buf.extend_from_slice(record.bytes());
             tail.next_tid = tail.next_tid.max(record.tid() + 1);

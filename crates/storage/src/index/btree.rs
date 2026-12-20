@@ -952,7 +952,7 @@ fn leaf_insert<const NUM_TOMBS: usize>(
 /// recovery redoes whole mtrs only.
 fn finish_change(result: Result<()>) {
     if let Err(e) = result {
-        fatal(format_args!("cannot finish a B+ tree split or merge: {e}"));
+        fatal!("cannot finish a B+ tree split or merge: {e}");
     }
 }
 

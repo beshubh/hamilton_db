@@ -375,7 +375,9 @@ impl Shared {
             // The transaction that asked has ended; a tuple that fails to be
             // reclaimed only wastes space.
             MutexGuard::unlocked(&mut passes, || {
-                let _ = self.garbage_collect();
+                if let Err(e) = self.garbage_collect() {
+                    log::warn!("garbage collection failed: {e}");
+                }
             });
             passes.done = began_at;
             self.finished.notify_all();

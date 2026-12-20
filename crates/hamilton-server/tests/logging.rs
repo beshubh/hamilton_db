@@ -213,15 +213,15 @@ fn recovery_and_checkpoints_are_logged_at_info() {
             .collect()
     };
     let recovery = messages(&server.startup, "storage::wal::recovery");
-    let [held, redone, finished] = &recovery[..] else {
+    let [summary] = &recovery[..] else {
         panic!("{}", server.startup)
     };
-    assert!(held.contains("the log holds"), "{held}");
+    assert!(summary.contains("recovered log"), "{summary}");
     assert!(
-        redone.contains("redo read") && !redone.contains("read 0 "),
-        "{redone}"
+        summary.contains("redid ") && !summary.contains("redid 0 "),
+        "{summary}"
     );
-    assert!(finished.contains("undid 1 uncommitted"), "{finished}");
+    assert!(summary.contains("undid 1 uncommitted"), "{summary}");
 
     run(&mut server.connect(), "INSERT INTO t (n) VALUES (4)");
     let logged = server.shut_down();

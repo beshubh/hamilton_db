@@ -252,14 +252,22 @@ pub fn open_with_options(
 /// cannot account for. Unwinding would let the change reach disk, or let a
 /// caller take back a commit that a crash keeps; recovery finishes the work
 /// from the log instead.
-pub(crate) fn fatal(why: fmt::Arguments<'_>) -> ! {
-    if ::log::log_enabled!(::log::Level::Error) {
-        ::log::error!("{why}");
+pub(crate) fn fatal_at(target: &str, why: fmt::Arguments<'_>) -> ! {
+    if ::log::log_enabled!(target: target, ::log::Level::Error) {
+        ::log::error!(target: target, "FATAL: {why}");
+        ::log::logger().flush();
     } else {
-        let _ = writeln!(std::io::stderr(), "hamilton: {why}");
+        let _ = writeln!(std::io::stderr(), "hamilton: FATAL: {why}");
     }
     std::process::abort()
 }
+
+macro_rules! fatal {
+    ($($arg:tt)*) => {
+        $crate::wal::fatal_at(module_path!(), format_args!($($arg)*))
+    };
+}
+pub(crate) use fatal;
 
 /// Runs `f` until it gets a frame. Work that must finish once begun, such
 /// as stamping a durable commit or undoing a write, would otherwise stop
@@ -280,7 +288,7 @@ pub(crate) struct NoUnwind(pub(crate) &'static str);
 impl Drop for NoUnwind {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            fatal(format_args!("panicked while {}", self.0));
+            fatal!("panicked while {}", self.0);
         }
     }
 }
@@ -293,7 +301,7 @@ mod tests {
     fn fatal_says_why_without_a_logger() {
         const CHILD: &str = "HAMILTON_TEST_FATAL";
         if std::env::var_os(CHILD).is_some() {
-            super::fatal(format_args!("the reason"));
+            super::fatal!("the reason");
         }
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "wal::tests::fatal_says_why_without_a_logger"])
@@ -303,7 +311,7 @@ mod tests {
         assert!(!out.status.success());
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
-            "hamilton: the reason\n"
+            "hamilton: FATAL: the reason\n"
         );
     }
 }

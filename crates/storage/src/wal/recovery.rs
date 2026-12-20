@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use common::{Lsn, PageId, TxnId};
 
@@ -35,15 +36,26 @@ pub(crate) fn recover(bpm: &Arc<BufferPoolManager>) -> Result<()> {
             in_log.end(),
         )));
     }
+    let analyze_started = Instant::now();
+    let (dirty, att, next_tid) = analyze(bpm, &checkpoint)?;
+    let analyze_ms = analyze_started.elapsed().as_millis();
+
+    let redo_started = Instant::now();
+    let records = redo(bpm, checkpoint.redo_lsn, dirty)?;
+    let redo_ms = redo_started.elapsed().as_millis();
+
+    let finish_started = Instant::now();
+    let (committed, undone) = finish_transactions(bpm, att, next_tid)?;
+    let finish_ms = finish_started.elapsed().as_millis();
+
     log::info!(
-        "the log holds {}..{}, redo from {}",
+        "recovered log {}..{} (redo from {}): analyzed in {analyze_ms} ms, \
+         redid {records} records in {redo_ms} ms, finished {committed} committed \
+         and undid {undone} uncommitted in {finish_ms} ms",
         in_log.start(),
         in_log.end(),
-        checkpoint.redo_lsn
+        checkpoint.redo_lsn,
     );
-    let (dirty, att, next_tid) = analyze(bpm, &checkpoint)?;
-    redo(bpm, checkpoint.redo_lsn, dirty)?;
-    finish_transactions(bpm, att, next_tid)?;
     let saved = checkpoint::sharp(bpm)?;
     if !saved.dirty.is_empty() || saved.redo_lsn != saved.start_lsn || !saved.att.is_empty() {
         return Err(StorageError::CorruptLog(format!(
@@ -104,7 +116,7 @@ fn analyze(
 /// not older than, and replays every free. The first record redo applies to
 /// a page replaces all of it, so redo never reads a page's copy on disk:
 /// see "Redo never reads a page from disk" in docs/internals/recovery.md.
-fn redo(bpm: &BufferPoolManager, redo_lsn: Lsn, mut dirty: HashMap<PageId, Lsn>) -> Result<()> {
+fn redo(bpm: &BufferPoolManager, redo_lsn: Lsn, mut dirty: HashMap<PageId, Lsn>) -> Result<usize> {
     let mut started = HashSet::new();
     let mut scan = bpm.log().scan(redo_lsn);
     let mut records = 0;
@@ -130,17 +142,17 @@ fn redo(bpm: &BufferPoolManager, redo_lsn: Lsn, mut dirty: HashMap<PageId, Lsn>)
             bpm.discard_page(page_id)?;
         }
     }
-    log::info!(
-        "redo read {records} records in {redo_lsn}..{}",
-        bpm.log().durable_end()
-    );
-    Ok(())
+    Ok(records)
 }
 
 /// Finishes each transaction in `att`: stamps a committed one's tuples,
 /// and undoes the others, first logging the `Abort` of one still running,
 /// as a runtime abort does. Each then gets its `End`.
-fn finish_transactions(bpm: &Arc<BufferPoolManager>, att: Att, next_tid: TxnId) -> Result<()> {
+fn finish_transactions(
+    bpm: &Arc<BufferPoolManager>,
+    att: Att,
+    next_tid: TxnId,
+) -> Result<(usize, usize)> {
     let entries = att.entries();
     // Their records chain onto the ones analysis found.
     bpm.log().restore(att, next_tid);
@@ -160,8 +172,7 @@ fn finish_transactions(bpm: &Arc<BufferPoolManager>, att: Att, next_tid: TxnId) 
     }
     let undone = losers.len();
     undo::undo_losers(losers)?;
-    log::info!("finished {committed} committed and undid {undone} uncommitted transactions");
-    Ok(())
+    Ok((committed, undone))
 }
 
 #[cfg(test)]

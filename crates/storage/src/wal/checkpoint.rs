@@ -152,8 +152,8 @@ pub(crate) fn sharp(bpm: &BufferPoolManager) -> Result<Checkpoint> {
 }
 
 /// Takes a checkpoint once `flush`, given the last one's `start_lsn`, has
-/// written its pages and counted them. Logs it only after letting go of
-/// `last_start`, so a slow stderr holds up no other checkpoint.
+/// written its pages and counted them. Logs only after letting go of
+/// `last_start`, so a slow logger holds up no other checkpoint.
 fn run_logged(
     bpm: &BufferPoolManager,
     kind: &str,
@@ -162,12 +162,15 @@ fn run_logged(
     let mut last_start = bpm.checkpoints().last_start.lock();
     let started = Instant::now();
     let written = flush(*last_start)?;
-    let checkpoint = take(bpm, &mut last_start)?;
+    let (checkpoint, remove_err) = take(bpm, &mut last_start)?;
     drop(last_start);
+    if let Some(e) = remove_err {
+        log::warn!("cannot remove old log segments: {e}");
+    }
     let (first, end) = (bpm.log().first_lsn(), bpm.log().end());
     log::info!(
         "{kind} checkpoint: wrote {written} pages in {} ms, {} left dirty; redo from {}; \
-         the live log is {} bytes from {first}",
+         retained log is {} bytes from {first}",
         started.elapsed().as_millis(),
         checkpoint.dirty.len(),
         checkpoint.redo_lsn,
@@ -176,7 +179,10 @@ fn run_logged(
     Ok(checkpoint)
 }
 
-fn take(bpm: &BufferPoolManager, last_start: &mut Lsn) -> Result<Checkpoint> {
+fn take(
+    bpm: &BufferPoolManager,
+    last_start: &mut Lsn,
+) -> Result<(Checkpoint, Option<StorageError>)> {
     let log = bpm.log();
     let disk = bpm.disk_manager();
     // Under the log's lock, so a page left out of `dirty` takes its next
@@ -226,10 +232,10 @@ fn take(bpm: &BufferPoolManager, last_start: &mut Lsn) -> Result<Checkpoint> {
     disk.save_meta(&directory, &checkpoint.encode())?;
     *last_start = start_lsn;
     // The checkpoint is saved; a segment left behind is removed by the next.
-    if let Err(e) = log.remove_segments_before(checkpoint.log_needed_from()) {
-        log::warn!("cannot remove old log segments: {e}");
-    }
-    Ok(checkpoint)
+    let remove_err = log
+        .remove_segments_before(checkpoint.log_needed_from())
+        .err();
+    Ok((checkpoint, remove_err))
 }
 
 /// How often `Checkpointer` looks at the log.
