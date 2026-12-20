@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use btree_index::BtreeIndex;
-use common::{IndexKind, Rid, Schema, Tuple};
+use common::{IndexKind, PageId, Rid, Schema, Tuple};
 use enum_dispatch::enum_dispatch;
 
 use crate::error::Result;
@@ -181,6 +181,20 @@ pub trait IndexTrait {
 
     /// Appends the locators of the rows with `key` to `result`.
     fn scan_key(&self, key: &Tuple, result: &mut Vec<RowLocator>) -> Result<()>;
+
+    /// Returns whether the index holds `key` for `locator`.
+    fn has_entry(&self, key: &Tuple, locator: &RowLocator) -> Result<bool>;
+
+    /// The page the index's B+ tree starts at, which names it in the
+    /// sweep's saved state.
+    fn header_page_id(&self) -> PageId;
+
+    /// Records that the entry `key` for `locator`, which is in the index, is
+    /// retired: garbage as soon as no version a reader may see needs it. The
+    /// startup sweep after a crash looks at the entries recorded here
+    /// instead of at every entry (see `crate::sweep`). Writers go through
+    /// `Transaction::retire_entry`.
+    fn note_retired(&self, key: &Tuple, locator: &RowLocator);
 }
 
 #[enum_dispatch(IndexTrait)]

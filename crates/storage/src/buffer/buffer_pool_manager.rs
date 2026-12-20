@@ -7,6 +7,7 @@ use crate::{
         page_guard::{PendingFlush, ReadPageGuard, TempPageGuard, WritePageGuard, flush_page},
         page_header::{set_page_lsn, verify_checksum},
     },
+    sweep::SweepState,
     wal::{
         checkpoint::{self, Checkpoints},
         log::Log,
@@ -201,6 +202,7 @@ pub struct BufferPoolManager {
     disk_manager: Arc<DiskManager>,
     log: Arc<Log>,
     checkpoints: Checkpoints,
+    sweep: Arc<SweepState>,
 }
 
 impl BufferPoolManager {
@@ -234,6 +236,7 @@ impl BufferPoolManager {
             disk_manager,
             log: Arc::new(log),
             checkpoints: Checkpoints::default(),
+            sweep: Arc::new(SweepState::default()),
         }
     }
 
@@ -259,6 +262,11 @@ impl BufferPoolManager {
 
     pub(crate) fn checkpoints(&self) -> &Checkpoints {
         &self.checkpoints
+    }
+
+    /// What the next startup sweep must look at; see `crate::sweep`.
+    pub fn sweep(&self) -> &Arc<SweepState> {
+        &self.sweep
     }
 
     /// The page id `new_page` hands out next.
@@ -315,6 +323,8 @@ impl BufferPoolManager {
     /// `PagePinned` if a guard holds the page. A page that is not in memory is
     /// still freed on disk, and one freed already is ignored.
     pub(crate) fn discard_page(&self, page_id: PageId) -> Result<()> {
+        // A page nobody holds any more holds no garbage either.
+        self.sweep.unflag(page_id);
         {
             let mut state = self.latch.lock();
             if let Some(&frame_id) = state.page_table.get(&page_id) {
@@ -408,6 +418,13 @@ impl BufferPoolManager {
             })?,
         }
         set_page_lsn(data, lsn);
+        // Exactly what the page holds after this record, so a flag the last
+        // checkpoint saved for a page a reclaim has since cleaned up comes
+        // off again, and one it never saved goes on.
+        match crate::wal::mtr::holds_a_deleted_tuple(data) {
+            true => self.sweep.flag(page_id),
+            false => self.sweep.unflag(page_id),
+        }
         guard.frame().set_rec_lsn_if_clean(lsn);
         Ok(())
     }

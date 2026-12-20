@@ -213,6 +213,15 @@ impl<CmpT: KeyComparator, const NUM_TOMBS: usize> Btree<CmpT, NUM_TOMBS> {
         Ok(self.get_root_page_id()? == INVALID_PAGE_ID)
     }
 
+    /// Returns whether the tree holds `key`.
+    pub fn contains(&self, key: &[u8]) -> Result<bool> {
+        let Some(guard) = self.find_leaf(Some(key), &self.comparator)? else {
+            return Ok(false);
+        };
+        let leaf = LeafPage::<NUM_TOMBS>::new(guard.get_data())?;
+        Ok(leaf.lookup(key, &self.comparator).is_some())
+    }
+
     /// Appends the record id of `key` to `result` and returns `true`, or
     /// returns `false` if the tree does not hold `key`.
     pub fn get_value(&self, key: &[u8], result: &mut Vec<Rid>) -> Result<bool> {

@@ -17,6 +17,7 @@
 //! Update                undo | page changes
 //! Clr                   undo_next u64 | page changes
 //! Completion, System    page changes
+//! Retired               index entries
 //! Commit, Abort, End    (empty)
 //! ```
 
@@ -54,6 +55,10 @@ pub enum Kind {
     Abort = 6,
     /// The transaction has nothing left in the log to do.
     End = 7,
+    /// Index entries the transaction's writes retired, for the sweep that
+    /// follows a crash (see [`crate::sweep`]). Changes no page, so neither
+    /// redo nor undo applies it.
+    Retired = 8,
 }
 
 impl TryFrom<u8> for Kind {
@@ -68,6 +73,7 @@ impl TryFrom<u8> for Kind {
             5 => Self::Commit,
             6 => Self::Abort,
             7 => Self::End,
+            8 => Self::Retired,
             other => return Err(other),
         })
     }
@@ -191,7 +197,7 @@ impl<'a> Record<'a> {
             Kind::Update => Undo::decode(self.body)?.1,
             Kind::Clr => self.split_undo_next()?.1,
             Kind::Completion | Kind::System => self.body,
-            Kind::Commit | Kind::Abort | Kind::End => return Ok(None),
+            Kind::Commit | Kind::Abort | Kind::End | Kind::Retired => return Ok(None),
         };
         PageChanges::decode(changes).map(Some)
     }

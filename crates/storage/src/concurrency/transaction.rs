@@ -51,12 +51,18 @@ use crate::concurrency::watermark::Watermark;
 use crate::error::{Result, StorageError};
 use crate::index::btree_index::BtreeIndex;
 use crate::index::{Index, IndexMetadata, IndexTrait, LocatorKind, RowLocator};
+use crate::sweep;
 use crate::table::table_heap::TableHeap;
 use crate::table::table_iterator::{TableIterator, TableRow};
 use crate::table::table_page::TupleMeta;
 use crate::table::undo_log::UndoLog;
 use crate::wal::txn_log::{self, Released, TxnLog};
 use crate::wal::{Logged, Mtr, MtrPage, NoUnwind, PageOp, fatal, undo};
+
+/// Bytes of retired entries a transaction holds before it logs them. Small
+/// enough that one record is nothing beside the writes that retired them,
+/// large enough that a row change with a few indexes logs one record.
+const RETIRED_RECORD_BYTES: usize = 8 << 10;
 
 /// What an ended transaction leaves for garbage collection: the tuples it
 /// left deleted and the index entries it retired. `built` holds the entries
@@ -139,6 +145,9 @@ pub struct Transaction {
     found: Mutex<Vec<TableEntry>>,
     /// The index entries this transaction's writes left behind.
     retired: Mutex<Vec<TableEntry>>,
+    /// Those of them not yet logged, already encoded for a `Retired` record;
+    /// see `note_retired`.
+    noted: Mutex<Vec<u8>>,
     /// The index entries `build_index` added.
     built: Mutex<Vec<TableEntry>>,
     /// See `on_end`.
@@ -181,6 +190,7 @@ impl Transaction {
             entry_lock,
             found: Mutex::new(Vec::new()),
             retired: Mutex::new(Vec::new()),
+            noted: Mutex::new(Vec::new()),
             built: Mutex::new(Vec::new()),
             on_end: Mutex::new(Vec::new()),
             released: Mutex::new(Vec::new()),
@@ -425,7 +435,8 @@ impl Transaction {
         key: &Tuple,
         locator: &RowLocator,
     ) -> Result<()> {
-        let _running = self.running()?;
+        let running = self.running()?;
+        self.note_retired(&running, index, key, locator);
         self.retired.lock().push(TableEntry {
             table: Arc::clone(table),
             index: Arc::clone(index),
@@ -433,6 +444,28 @@ impl Transaction {
             locator: locator.clone(),
         });
         Ok(())
+    }
+
+    /// Records that `key` for `locator` in `index` is retired, for the
+    /// sweep that follows a crash: in memory now, not when this transaction
+    /// ends, so that a checkpoint while it runs saves it too, and in the
+    /// log, which is what the sweep reads when no checkpoint followed. The
+    /// log takes them in batches, so that a transaction that retires
+    /// millions does not build one record out of them all.
+    fn note_retired(
+        &self,
+        log: &TxnLog<txn_log::Running>,
+        index: &Arc<Index>,
+        key: &Tuple,
+        locator: &RowLocator,
+    ) {
+        index.note_retired(key, locator);
+        let mut noted = self.noted.lock();
+        sweep::encode_candidate(&mut noted, index.header_page_id(), key.data(), locator);
+        if noted.len() >= RETIRED_RECORD_BYTES {
+            log.retired(&noted);
+            noted.clear();
+        }
     }
 
     /// Fills `index`, a new index of `table` that no write has seen yet, with
@@ -453,7 +486,7 @@ impl Transaction {
         table: &Arc<IndexedTable>,
         index: &Arc<Index>,
     ) -> Result<Option<Tuple>> {
-        let _running = self.running()?;
+        let running = self.running()?;
         let unique = index.metadata().kind().is_unique();
         if unique {
             self.check_heads_committed(table)?;
@@ -461,15 +494,24 @@ impl Transaction {
         let watermark = self.watermark.get();
         let mut rows = table.heap.iter()?;
         while let Some(heads) = rows.next_batch_with_deleted()? {
-            for (_, head) in heads {
+            for (meta, head) in heads {
                 let rid = head.rid().expect("rows read from a page carry their rid");
-                for (key, locator) in
-                    index_versions::row_entries(table, index, rid, watermark, &self.undo)?
-                {
+                let entries =
+                    index_versions::row_entries(table, index, rid, watermark, &self.undo)?;
+                // The one entry of a row whose newest version is committed
+                // and live is that version's, and a later write retires it.
+                // Every other entry here is one of a version a crash loses,
+                // so the sweep that follows one must check it.
+                let committed = !meta.is_deleted && meta.ts & TXN_UNCOMMITTED_BIT == 0;
+                let lost = !committed || entries.len() > 1;
+                for (key, locator) in entries {
                     // Redo-only: an index that is never recorded is never read.
                     {
                         let _entries = self.entry_lock.read();
                         index.insert_entry(&key, &locator, Logged::System)?;
+                    }
+                    if lost {
+                        self.note_retired(&running, index, &key, &locator);
                     }
                     self.built.lock().push(TableEntry {
                         table: Arc::clone(table),
@@ -586,6 +628,8 @@ impl Transaction {
         garbage: &mut Garbage,
     ) -> Option<TxnLog<txn_log::Committed>> {
         self.found.lock().clear();
+        // Before the `Commit`, which makes them durable.
+        log.retired(&mem::take(&mut *self.noted.lock()));
         garbage.entries.append(&mut self.retired.lock());
         garbage.built.append(&mut self.built.lock());
         let Some(log) = log.commit() else {
@@ -626,6 +670,10 @@ impl Transaction {
                 .filter(|entry| !made.contains(&header_page_id(&entry.index))),
         );
         self.retired.lock().clear();
+        // Nothing this transaction retired is garbage: the rollback below
+        // puts back the versions that needed those entries. The ones
+        // already logged cost the next sweep after a crash a lookup each.
+        self.noted.lock().clear();
         let inserted: HashSet<Rid, IntKeys> = match undo::rollback(log) {
             Ok(inserted) => inserted.into_iter().collect(),
             Err(e) => fatal!("cannot roll back transaction {}: {e}", self.tid),

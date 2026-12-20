@@ -42,7 +42,7 @@ impl TxnStatus {
     pub(crate) fn after(status: Option<Self>, kind: Kind) -> Option<Option<Self>> {
         use TxnStatus::{Aborting, Committed, Running};
         let (from, to): (&[Option<Self>], _) = match kind {
-            Kind::Update => (&[None, Some(Running)], Some(Running)),
+            Kind::Update | Kind::Retired => (&[None, Some(Running)], Some(Running)),
             Kind::Commit => (&[Some(Running)], Some(Committed)),
             Kind::Abort => (&[Some(Running)], Some(Aborting)),
             Kind::Completion => (&[Some(Committed)], Some(Committed)),
@@ -320,8 +320,13 @@ impl<S> TxnLog<S> {
     }
 
     fn append(&self, kind: Kind) -> Lsn {
+        self.append_with(kind, |_| {})
+    }
+
+    fn append_with(&self, kind: Kind, body: impl FnOnce(&mut Vec<u8>)) -> Lsn {
         let appended = MARKER.with_borrow_mut(|record| {
             record.begin(kind, self.tid);
+            body(record.body());
             record.finish();
             self.bpm.log().append(record, |_| {})
         });
@@ -343,6 +348,20 @@ impl TxnLog<Running> {
 
     pub(crate) fn note_logged(&self) {
         self.state.logged.store(true, Ordering::Relaxed);
+    }
+
+    /// Logs the already-encoded index entries `retired` as this transaction's,
+    /// so that the sweep after a crash checks them even if no checkpoint saved
+    /// them. The commit that follows makes them durable; an abort leaves them
+    /// in the log, where they cost the next sweep one lookup each.
+    pub(crate) fn retired(&self, retired: &[u8]) {
+        if retired.is_empty() {
+            return;
+        }
+        self.note_logged();
+        self.append_with(Kind::Retired, |body| {
+            body.extend_from_slice(retired);
+        });
     }
 
     fn has_records(&self) -> bool {
@@ -565,6 +584,10 @@ pub(crate) fn free_storage(
     let mtr = bpm.mtr(by);
     for page_id in pages {
         mtr.free_page(page_id);
+    }
+    mtr.commit();
+    if !trees.is_empty() {
+        bpm.sweep().drop_headers(trees);
     }
     Ok(())
 }

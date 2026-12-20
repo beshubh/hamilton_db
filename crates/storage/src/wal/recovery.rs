@@ -10,7 +10,9 @@ use common::{Lsn, PageId, TxnId};
 
 use crate::buffer::buffer_pool_manager::BufferPoolManager;
 use crate::error::{Result, StorageError};
+use crate::sweep;
 use crate::wal::checkpoint::{self, Checkpoint};
+use crate::wal::record::Kind;
 use crate::wal::txn_log::{self, Att, Resumed};
 use crate::wal::undo;
 
@@ -35,6 +37,12 @@ pub(crate) fn recover(bpm: &Arc<BufferPoolManager>) -> Result<()> {
             in_log.start(),
             in_log.end(),
         )));
+    }
+    // A state that is missing, or that does not read back, says nothing
+    // about where the garbage is, so the database is swept whole.
+    match &checkpoint.sweep {
+        Some(saved) if bpm.sweep().restore(saved).is_ok() => {}
+        _ => bpm.sweep().require_full(),
     }
     let analyze_started = Instant::now();
     let (dirty, att, next_tid) = analyze(bpm, &checkpoint)?;
@@ -122,6 +130,13 @@ fn redo(bpm: &BufferPoolManager, redo_lsn: Lsn, mut dirty: HashMap<PageId, Lsn>)
     let mut records = 0;
     while let Some(record) = scan.next_record()? {
         records += 1;
+        // The entries retired since the checkpoint that saved the state,
+        // which is the one this redo starts from.
+        if record.kind == Kind::Retired {
+            for candidate in sweep::logged(record.body)? {
+                bpm.sweep().note(candidate);
+            }
+        }
         let Some(changes) = record.page_changes()? else {
             continue;
         };

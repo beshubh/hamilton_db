@@ -32,6 +32,10 @@ pub(crate) struct Checkpoint {
     pub dirty: Vec<(PageId, Lsn)>,
     /// The transactions with records before `start_lsn` and no `End`.
     pub att: Att,
+    /// What the next startup sweep must look at, as `SweepState::save`
+    /// wrote it, or `None` if the checkpoint ends without it, in which case
+    /// the next sweep looks at everything (see `crate::sweep`).
+    pub sweep: Option<Vec<u8>>,
 }
 
 impl Checkpoint {
@@ -57,6 +61,7 @@ impl Checkpoint {
                 next_tid: FIRST_TXN_ID,
                 dirty: Vec::new(),
                 att: Att::default(),
+                sweep: Some(crate::sweep::NOTHING_SAVED.to_vec()),
             });
         }
         let corrupt = || StorageError::CorruptMetadata("bad checkpoint".into());
@@ -74,9 +79,8 @@ impl Checkpoint {
             })
             .collect();
         let (att, rest) = Att::decode(rest)?;
-        if !rest.is_empty() {
-            return Err(corrupt());
-        }
+        // A checkpoint with no sweep state ends here.
+        let sweep = (!rest.is_empty()).then(|| rest.to_vec());
         Ok(Self {
             start_lsn: u64_at(0),
             redo_lsn: u64_at(8),
@@ -84,6 +88,7 @@ impl Checkpoint {
             next_page_id: PageId::from_le_bytes(head[24..28].try_into().unwrap()),
             dirty,
             att,
+            sweep,
         })
     }
 
@@ -92,7 +97,8 @@ impl Checkpoint {
     /// rec_lsn: u64)*, att`, all little-endian, the transaction table as
     /// `Att::encode` lays it out.
     fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(HEAD + self.dirty.len() * DIRTY_ENTRY);
+        let sweep_len = self.sweep.as_ref().map_or(0, Vec::len);
+        let mut bytes = Vec::with_capacity(HEAD + self.dirty.len() * DIRTY_ENTRY + sweep_len);
         bytes.extend_from_slice(&self.start_lsn.to_le_bytes());
         bytes.extend_from_slice(&self.redo_lsn.to_le_bytes());
         bytes.extend_from_slice(&self.next_tid.to_le_bytes());
@@ -103,6 +109,9 @@ impl Checkpoint {
             bytes.extend_from_slice(&rec_lsn.to_le_bytes());
         }
         self.att.encode(&mut bytes);
+        if let Some(sweep) = &self.sweep {
+            bytes.extend_from_slice(sweep);
+        }
         bytes
     }
 }
@@ -196,6 +205,11 @@ fn take(
     // Every record before `start_lsn` set its pages' rec_lsn as it was
     // appended, so the walk over every frame can run without holding off
     // appends.
+    // Saved after `start_lsn`, so a flag or an entry the state loses after
+    // this is lost by a change logged after `start_lsn`, which analysis
+    // and redo read, and one it has lost already was lost by a change
+    // logged before it, which this checkpoint's sync makes durable.
+    let sweep = Some(bpm.sweep().save());
     let dirty = bpm.dirty_pages();
     // Frames are scanned before the directory is copied. A page the scan
     // finds clean finished its write, and a first write's slot is in the
@@ -220,6 +234,7 @@ fn take(
         next_tid,
         dirty,
         att,
+        sweep,
     };
     // Saving it would replace a checkpoint recovery can start from with one
     // it cannot.
@@ -390,6 +405,37 @@ mod tests {
         assert_eq!(heap.get(rid).unwrap().0, TupleMeta::new(2));
         let guard = storage.bpm.read_page(rid.page_id, AccessType::Unknown);
         assert!(TablePage::new(guard.get_data()).is_ok());
+    }
+
+    /// A checkpoint that ends without a sweep state section is not
+    /// trusted. The open that reads one sweeps everything rather than take the
+    /// part of the state it can see for all of it.
+    #[test]
+    fn a_checkpoint_with_no_sweep_state_asks_for_a_whole_sweep() {
+        let dir = TempDir::new().unwrap();
+        let storage = open(&dir);
+        let heap = TableHeap::create(Arc::clone(&storage.bpm)).unwrap();
+        let mut meta = TupleMeta::new(1);
+        let rid = heap
+            .insert(Logged::System, &meta, &row(b"deleted"))
+            .unwrap();
+        meta.is_deleted = true;
+        heap.update_meta(rid, &meta).unwrap();
+        let checkpoint = sharp(&storage.bpm).unwrap();
+        assert!(checkpoint.sweep.is_some(), "saved no sweep state");
+        let disk = storage.bpm.disk_manager();
+        let older = Checkpoint {
+            sweep: None,
+            ..checkpoint
+        };
+        disk.save_meta(&disk.directory(), &older.encode()).unwrap();
+        drop((heap, storage));
+
+        let storage = open(&dir);
+        assert!(
+            storage.bpm.sweep().needs_full(),
+            "trusted a checkpoint that saved no sweep state"
+        );
     }
 
     #[test]
