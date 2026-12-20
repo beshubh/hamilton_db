@@ -173,6 +173,12 @@ impl TransactionManager {
     ///
     /// Panics if the collector thread has died.
     pub fn wait_for_gc(&self) {
+        assert!(self.try_wait_for_gc(), "the garbage collector thread died");
+    }
+
+    /// `wait_for_gc`, returning false instead of panicking if the collector
+    /// thread has died.
+    fn try_wait_for_gc(&self) -> bool {
         let mut passes = self.shared.request_pass();
         let target = passes.requested;
         while passes.done < target {
@@ -180,11 +186,11 @@ impl TransactionManager {
                 .finished
                 .wait_for(&mut passes, Duration::from_millis(100));
             let dead = self.collector.as_ref().is_none_or(|c| c.is_finished());
-            assert!(
-                passes.done >= target || !dead,
-                "the garbage collector thread died"
-            );
+            if passes.done < target && dead {
+                return false;
+            }
         }
+        true
     }
 
     /// Collects everything the queue holds, so that the restart that loses
@@ -199,9 +205,12 @@ impl TransactionManager {
     /// version a reader may see still needs, and the writer of that version
     /// queues the item again when it retires or rolls back (see
     /// `index_versions`), so keeping is not losing. Giving up on an item
-    /// is, and so is a queue a running transaction kept items in.
+    /// is, and so is a queue a running transaction kept items in, and so is
+    /// a collector thread that died, perhaps holding items it took.
     pub fn drain_garbage(&self) -> Result<bool> {
-        self.wait_for_gc();
+        if !self.try_wait_for_gc() {
+            return Ok(false);
+        }
         self.garbage_collect()?;
         let queued = !self.shared.garbage.lock().is_empty();
         Ok(!queued && !self.shared.gave_up.load(Ordering::Acquire))
@@ -417,7 +426,9 @@ impl Shared {
             // The transaction that asked has ended; a tuple that fails to be
             // reclaimed only wastes space.
             MutexGuard::unlocked(&mut passes, || {
-                let _ = self.garbage_collect();
+                if let Err(e) = self.garbage_collect() {
+                    log::warn!("garbage collection failed: {e}");
+                }
             });
             passes.done = began_at;
             self.finished.notify_all();

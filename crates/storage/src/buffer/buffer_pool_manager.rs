@@ -442,8 +442,14 @@ impl BufferPoolManager {
     /// clean. Takes the page's latch in shared mode, so it waits for any
     /// writer to finish. Returns `false` if the page is not in memory.
     pub fn flush_page(&self, page_id: PageId) -> Result<bool> {
+        Ok(self.flush_in_memory(page_id)?.is_some())
+    }
+
+    /// `flush_page`, but returns whether the page was dirty, and so written,
+    /// or `None` if it is not in memory.
+    fn flush_in_memory(&self, page_id: PageId) -> Result<Option<bool>> {
         let Some(frame) = self.pin_for_flush(&self.latch.lock(), page_id) else {
-            return Ok(false);
+            return Ok(None);
         };
         // The guard waits for the latch outside the buffer pool latch and
         // unpins when it goes out of scope.
@@ -455,22 +461,22 @@ impl BufferPoolManager {
         );
         // The page was still loading and its read failed.
         if frame.page_id() != Some(page_id) {
-            return Ok(false);
+            return Ok(None);
         }
-        guard.flush(&self.disk_scheduler, &self.log)?;
-        Ok(true)
+        guard.flush(&self.disk_scheduler, &self.log).map(Some)
     }
 
-    /// Flushes every page currently in memory. Pages evicted while this runs
-    /// were already written back by the eviction.
-    pub fn flush_all_pages(&self) -> Result<()> {
+    /// Flushes every page currently in memory and returns how many it wrote.
+    /// Pages evicted while this runs were already written back by the
+    /// eviction.
+    pub fn flush_all_pages(&self) -> Result<usize> {
         let page_ids: Vec<PageId> = self.latch.lock().page_table.keys().copied().collect();
         self.flush_pages(&page_ids)
     }
 
     /// Flushes every page whose first change since it was last written is
-    /// older than the record at `lsn`.
-    pub(crate) fn flush_older_than(&self, lsn: Lsn) -> Result<()> {
+    /// older than the record at `lsn`, and returns how many it wrote.
+    pub(crate) fn flush_older_than(&self, lsn: Lsn) -> Result<usize> {
         let page_ids: Vec<PageId> = self
             .dirty_pages()
             .into_iter()
@@ -497,26 +503,30 @@ impl BufferPoolManager {
 
     /// Writes the dirty pages among `page_ids` in batches, with every write
     /// in a batch queued before waiting on any, so the disk scheduler's
-    /// workers run them in parallel.
-    fn flush_pages(&self, page_ids: &[PageId]) -> Result<()> {
+    /// workers run them in parallel. Returns how many it wrote.
+    fn flush_pages(&self, page_ids: &[PageId]) -> Result<usize> {
         // Each batch keeps its pages pinned, so a small pool flushes fewer at
         // once to leave frames free for other threads.
         let batch_size = (self.num_frames / 8).clamp(1, 64);
+        let mut written = 0;
         let mut busy = Vec::new();
         for batch in page_ids.chunks(batch_size) {
-            busy.extend(self.flush_batch(batch)?);
+            let (batch_written, batch_busy) = self.flush_batch(batch)?;
+            written += batch_written;
+            busy.extend(batch_busy);
         }
         for page_id in busy {
-            self.flush_page(page_id)?;
+            written += usize::from(self.flush_in_memory(page_id)? == Some(true));
         }
-        Ok(())
+        Ok(written)
     }
 
     /// Writes the dirty pages among `page_ids` at once. Each page's read latch
     /// is held until its write is done, so only latches that are free are
-    /// taken: waiting for one while holding others could deadlock. Returns the
-    /// pages whose latch a writer held, for the caller to flush one at a time.
-    fn flush_batch(&self, page_ids: &[PageId]) -> Result<Vec<PageId>> {
+    /// taken: waiting for one while holding others could deadlock. Returns how
+    /// many it wrote, and the pages whose latch a writer held, for the caller
+    /// to flush one at a time.
+    fn flush_batch(&self, page_ids: &[PageId]) -> Result<(usize, Vec<PageId>)> {
         let frames: Vec<_> = {
             let state = self.latch.lock();
             page_ids
@@ -545,12 +555,13 @@ impl BufferPoolManager {
                 }
             }
         }
+        let written = writes.len();
         // Waits on every write, even after one fails.
         writes
             .into_iter()
             .map(PendingFlush::wait)
             .fold(queued, Result::and)?;
-        Ok(busy)
+        Ok((written, busy))
     }
 
     /// Pins the page's frame for a flush, or returns `None` if the page is not
@@ -646,7 +657,9 @@ impl BufferPoolManager {
         // waiting here could deadlock with a thread that holds this one and
         // wants them. A page in use is a poor victim anyway.
         let written = match frame.try_get_data() {
-            Some(data) => flush_page(page_id, frame, &data, &self.disk_scheduler, &self.log),
+            Some(data) => {
+                flush_page(page_id, frame, &data, &self.disk_scheduler, &self.log).map(drop)
+            }
             None => Ok(()),
         };
 
@@ -1021,8 +1034,9 @@ mod tests {
         for &pid in &pids {
             write_bytes(&bpm, pid, &[pid as u8 + 1; 4]);
         }
-        bpm.flush_all_pages().unwrap();
+        assert_eq!(bpm.flush_all_pages().unwrap(), 3);
         assert_eq!(dm.num_writes(), 3);
+        assert_eq!(bpm.flush_all_pages().unwrap(), 0, "every page is clean");
 
         let mut buf = [0u8; PAGE_SIZE];
         for &pid in &pids {
@@ -1091,7 +1105,7 @@ mod tests {
         assert!(!flusher.is_finished());
         drop(guard);
         drop(mtr);
-        flusher.join().unwrap();
+        assert_eq!(flusher.join().unwrap(), 2);
 
         assert_eq!(dm.num_writes(), 2);
         let mut buf = [0u8; PAGE_SIZE];

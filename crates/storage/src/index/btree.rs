@@ -55,6 +55,7 @@ use crate::page::btree_leaf_page::{BtreeLeafPage, InsertPosition};
 use crate::page::btree_page::{KeyComparator, check_key_size};
 use crate::page::page_guard::ReadPageGuard;
 use crate::page::page_header::{PageHeader, PageType};
+use crate::wal::fatal;
 use crate::wal::mtr::{Logged, Mtr, MtrPage};
 use crate::wal::op::PageOp;
 
@@ -960,8 +961,7 @@ fn leaf_insert<const NUM_TOMBS: usize>(
 /// recovery redoes whole mtrs only.
 fn finish_change(result: Result<()>) {
     if let Err(e) = result {
-        eprintln!("hamilton: cannot finish a B+ tree split or merge: {e}");
-        std::process::abort();
+        fatal!("cannot finish a B+ tree split or merge: {e}");
     }
 }
 

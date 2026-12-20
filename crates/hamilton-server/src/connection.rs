@@ -72,12 +72,16 @@ pub(crate) fn serve(db: &Database, mut stream: TcpStream) -> io::Result<()> {
                 if let Err(Failure { code, message }) =
                     extended.handle(&mut session, message, &mut out)
                 {
+                    if code == "XX000" {
+                        log::error!("internal error ({code}): {message}");
+                    }
                     backend::error_response(&mut out, code, &message);
                     skipping = true;
                 }
             }
             Message::Unexpected(tag) => {
                 let message = format!("unexpected message type {:?}", tag as char);
+                log::warn!("{message}");
                 backend::error_response(&mut out, "08P01", &message);
                 stream.write_all(&out)?;
                 return Ok(());
@@ -111,6 +115,7 @@ fn handshake(
                     version >> 16,
                     version & 0xffff
                 );
+                log::warn!("{message}");
                 backend::error_response(out, "0A000", &message);
                 stream.write_all(out)?;
                 return Ok(false);
@@ -142,7 +147,14 @@ fn query(catalog: &Catalog, session: &mut Session, sql: &str, out: &mut Vec<u8>)
         write_output(out, &output);
     });
     match result {
-        Err(err) => backend::error_response(out, sqlstate(&err), &err.to_string()),
+        Err(err) => {
+            let code = sqlstate(&err);
+            let message = err.to_string();
+            if code == "XX000" {
+                log::error!("internal error ({code}): {message}");
+            }
+            backend::error_response(out, code, &message);
+        }
         Ok(()) if !ran => backend::empty_query_response(out),
         Ok(()) => {}
     }
