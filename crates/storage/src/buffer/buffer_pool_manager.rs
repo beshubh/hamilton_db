@@ -1,5 +1,5 @@
 use crate::{
-    buffer::arc_replacer::{AccessType, ArcReplacer},
+    buffer::arc_replacer::AccessType,
     disk::{disk_manager::DiskManager, disk_scheduler::DiskScheduler},
     error::{Result, StorageError},
     page::{
@@ -17,12 +17,12 @@ use crate::{
 };
 use common::hash::IntKeys;
 use common::{FrameId, INVALID_LSN, INVALID_PAGE_ID, Lsn, PageId};
-use parking_lot::{ArcRwLockReadGuard, ArcRwLockWriteGuard, Mutex, MutexGuard, RawRwLock, RwLock};
+use parking_lot::{ArcRwLockReadGuard, ArcRwLockWriteGuard, Mutex, RawRwLock, RwLock};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -30,6 +30,14 @@ use std::{
 /// pool is allocated up front, so this is what it costs even when the
 /// database is smaller.
 pub const DEFAULT_POOL_SIZE: usize = 16_384;
+
+const PAGE_TABLE_SHARDS: usize = 256;
+const MAX_USAGE: u8 = 5;
+
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+type PageTableShard = CachePadded<RwLock<HashMap<PageId, FrameId, IntKeys>>>;
 
 pub type FrameReadLatch = ArcRwLockReadGuard<RawRwLock, PageBuf>;
 pub type FrameWriteLatch = ArcRwLockWriteGuard<RawRwLock, PageBuf>;
@@ -50,6 +58,10 @@ pub struct FrameHeader {
     rec_lsn: AtomicU64,
     /// Page currently stored in the frame, or `INVALID_PAGE_ID` if empty.
     page_id: AtomicI32,
+    usage_count: AtomicU8,
+    /// Set if a failed load left waiters holding pins; CLOCK-sweep reclaims
+    /// the frame once `pin_count` hits 0.
+    orphaned: AtomicBool,
 }
 
 impl FrameHeader {
@@ -65,6 +77,8 @@ impl FrameHeader {
             is_dirty: AtomicBool::new(false),
             rec_lsn: AtomicU64::new(INVALID_LSN),
             page_id: AtomicI32::new(INVALID_PAGE_ID),
+            usage_count: AtomicU8::new(0),
+            orphaned: AtomicBool::new(false),
         }
     }
 
@@ -146,6 +160,24 @@ impl FrameHeader {
         self.data.try_write_arc()
     }
 
+    /// Records an access for CLOCK-sweep. Scans cap at 1 so they cannot push
+    /// hot pages out, and hot pages at `MAX_USAGE` skip the atomic store.
+    pub(crate) fn touch(&self, access_type: AccessType) {
+        let u = self.usage_count.load(Ordering::Relaxed);
+        match access_type {
+            AccessType::Scan => {
+                if u == 0 {
+                    self.usage_count.store(1, Ordering::Relaxed);
+                }
+            }
+            _ => {
+                if u < MAX_USAGE {
+                    self.usage_count.store(u + 1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     /// Zeroes the data and clears all metadata so the frame can be reused.
     /// Waits for the write latch, so no guard can be looking at the data.
     pub fn reset(&self) {
@@ -155,33 +187,17 @@ impl FrameHeader {
         self.is_dirty.store(false, Ordering::Release);
         self.rec_lsn.store(INVALID_LSN, Ordering::Release);
         self.page_id.store(INVALID_PAGE_ID, Ordering::Release);
+        self.usage_count.store(0, Ordering::Release);
+        self.orphaned.store(false, Ordering::Release);
     }
 }
 
-/// The part of the buffer pool that changes as pages move in and out of
-/// memory. Only touched while holding the buffer pool latch.
-#[derive(Default)]
-pub(crate) struct BufferPoolManagerState {
-    page_table: HashMap<PageId, FrameId, IntKeys>,
-    free_frames: VecDeque<FrameId>,
-}
-
-/// The buffer pool latch. Page guards hold a clone so they can unpin under it.
-pub(crate) type BpmLatch = Arc<Mutex<BufferPoolManagerState>>;
-
 /// Caches disk pages in a fixed number of in-memory frames.
 ///
-/// Callers get pages through page guards, which keep the frame pinned and
-/// latched for as long as they live. When a page is needed and no frame is
-/// free, the ARC replacer picks an unpinned frame to evict, writing it back
-/// first if it is dirty.
-///
-/// Lock order is always buffer pool latch, then frame latch. Page guards
-/// release their frame latch before taking the buffer pool latch to unpin.
-///
-/// The buffer pool latch is never held during disk I/O. A miss holds only the
-/// frame latch while it writes back the victim and reads the new page, so
-/// threads that want other pages are not held up (see `pin_page`).
+/// Lock order is `evict_lock` -> one `page_table` shard -> `free_frames` ->
+/// frame latch (only on an exclusively-owned frame). None of the pool locks
+/// are held during disk I/O; page guards release their frame latch before
+/// unpinning.
 ///
 /// A durable page changes only through an `Mtr` (see `mtr`), and reaches
 /// disk only once the log is durable up to its LSN. Temporary pages, from
@@ -191,8 +207,10 @@ pub struct BufferPoolManager {
     next_page_id: AtomicI32,
     next_temp_page_id: AtomicI32,
     frames: Vec<Arc<FrameHeader>>,
-    latch: BpmLatch,
-    replacer: Arc<ArcReplacer>,
+    page_table: Box<[PageTableShard; PAGE_TABLE_SHARDS]>,
+    free_frames: Mutex<VecDeque<FrameId>>,
+    /// Serializes CLOCK-sweep victim selection and owns the clock hand.
+    evict_lock: Mutex<usize>,
     disk_scheduler: Arc<DiskScheduler>,
     /// Asked directly whether a page was ever written. One that was not
     /// reads as zeros and has nothing on disk to free, so neither needs a
@@ -220,18 +238,22 @@ impl BufferPoolManager {
             .enumerate()
             .map(|(i, data)| Arc::new(FrameHeader::with_data(i as FrameId, data)))
             .collect();
-        let state = BufferPoolManagerState {
-            page_table: HashMap::default(),
-            free_frames: (0..num_frames as FrameId).collect(),
-        };
+        let page_table: Box<[PageTableShard; PAGE_TABLE_SHARDS]> = (0..PAGE_TABLE_SHARDS)
+            .map(|_| CachePadded(RwLock::new(HashMap::default())))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("exact shard count");
         let next_page_id = disk_manager.next_page_id();
         Self {
             num_frames,
             next_page_id: AtomicI32::new(next_page_id),
             next_temp_page_id: AtomicI32::new(TEMP_PAGE_BASE),
             frames,
-            latch: Arc::new(Mutex::new(state)),
-            replacer: Arc::new(ArcReplacer::new(num_frames)),
+            page_table,
+            free_frames: Mutex::new((0..num_frames as FrameId).collect()),
+            evict_lock: Mutex::new(0),
             disk_scheduler: Arc::new(DiskScheduler::new(Arc::clone(&disk_manager))),
             disk_manager,
             log: Arc::new(log),
@@ -325,18 +347,29 @@ impl BufferPoolManager {
     pub(crate) fn discard_page(&self, page_id: PageId) -> Result<()> {
         // A page nobody holds any more holds no garbage either.
         self.sweep.unflag(page_id);
-        {
-            let mut state = self.latch.lock();
-            if let Some(&frame_id) = state.page_table.get(&page_id) {
+        let freed = {
+            let mut shard = self.shard(page_id).write();
+            if let Some(&frame_id) = shard.get(&page_id) {
                 let frame = self.frame(frame_id);
-                if frame.pin_count() > 0 {
-                    return Err(StorageError::PagePinned(page_id));
+                if frame.page_id() == Some(page_id) {
+                    if frame.pin_count() > 0 {
+                        return Err(StorageError::PagePinned(page_id));
+                    }
+                    shard.remove(&page_id);
+                    frame.pin();
+                    frame.set_page_id(None);
+                    Some(frame_id)
+                } else {
+                    shard.remove(&page_id);
+                    None
                 }
-                state.page_table.remove(&page_id);
-                self.replacer.remove(frame_id);
-                frame.reset();
-                state.free_frames.push_back(frame_id);
+            } else {
+                None
             }
+        };
+        if let Some(frame_id) = freed {
+            self.frame(frame_id).reset();
+            self.free_frames.lock().push_back(frame_id);
         }
         if !self.disk_manager.has_page(page_id) {
             return Ok(());
@@ -354,12 +387,7 @@ impl BufferPoolManager {
     ) -> Result<ReadPageGuard> {
         loop {
             let frame = self.pin_page(page_id, access_type, Load::Read)?;
-            let guard = ReadPageGuard::new(
-                page_id,
-                Arc::clone(&frame),
-                Arc::clone(&self.replacer),
-                Arc::clone(&self.latch),
-            );
+            let guard = ReadPageGuard::new(page_id, Arc::clone(&frame));
             // The load we waited on failed and left the frame empty; dropping
             // the guard unpins it, and the next try reads the page itself.
             if frame.page_id() == Some(page_id) {
@@ -378,12 +406,7 @@ impl BufferPoolManager {
     ) -> Result<WritePageGuard> {
         loop {
             let frame = self.pin_page(page_id, access_type, Load::Read)?;
-            let guard = WritePageGuard::new(
-                page_id,
-                Arc::clone(&frame),
-                Arc::clone(&self.replacer),
-                Arc::clone(&self.latch),
-            );
+            let guard = WritePageGuard::new(page_id, Arc::clone(&frame));
             // See `checked_read_page`.
             if frame.page_id() == Some(page_id) {
                 return Ok(guard);
@@ -402,12 +425,7 @@ impl BufferPoolManager {
             Load::Read
         };
         let frame = self.pin_page(page_id, AccessType::Unknown, load)?;
-        let mut guard = WritePageGuard::new(
-            page_id,
-            Arc::clone(&frame),
-            Arc::clone(&self.replacer),
-            Arc::clone(&self.latch),
-        );
+        let mut guard = WritePageGuard::new(page_id, Arc::clone(&frame));
         let data = guard.data_mut_for_mtr();
         match redo {
             PageRedo::Image(image) => data.copy_from_slice(image),
@@ -448,17 +466,10 @@ impl BufferPoolManager {
     /// `flush_page`, but returns whether the page was dirty, and so written,
     /// or `None` if it is not in memory.
     fn flush_in_memory(&self, page_id: PageId) -> Result<Option<bool>> {
-        let Some(frame) = self.pin_for_flush(&self.latch.lock(), page_id) else {
+        let Some(frame) = self.pin_for_flush(page_id) else {
             return Ok(None);
         };
-        // The guard waits for the latch outside the buffer pool latch and
-        // unpins when it goes out of scope.
-        let guard = ReadPageGuard::new(
-            page_id,
-            Arc::clone(&frame),
-            Arc::clone(&self.replacer),
-            Arc::clone(&self.latch),
-        );
+        let guard = ReadPageGuard::new(page_id, Arc::clone(&frame));
         // The page was still loading and its read failed.
         if frame.page_id() != Some(page_id) {
             return Ok(None);
@@ -470,7 +481,10 @@ impl BufferPoolManager {
     /// Pages evicted while this runs were already written back by the
     /// eviction.
     pub fn flush_all_pages(&self) -> Result<usize> {
-        let page_ids: Vec<PageId> = self.latch.lock().page_table.keys().copied().collect();
+        let mut page_ids = Vec::new();
+        for shard in self.page_table.iter() {
+            page_ids.extend(shard.0.read().keys().copied());
+        }
         self.flush_pages(&page_ids)
     }
 
@@ -527,23 +541,15 @@ impl BufferPoolManager {
     /// many it wrote, and the pages whose latch a writer held, for the caller
     /// to flush one at a time.
     fn flush_batch(&self, page_ids: &[PageId]) -> Result<(usize, Vec<PageId>)> {
-        let frames: Vec<_> = {
-            let state = self.latch.lock();
-            page_ids
-                .iter()
-                .filter_map(|&page_id| Some((page_id, self.pin_for_flush(&state, page_id)?)))
-                .collect()
-        };
+        let frames: Vec<_> = page_ids
+            .iter()
+            .filter_map(|&page_id| Some((page_id, self.pin_for_flush(page_id)?)))
+            .collect();
         let mut busy = Vec::new();
         let mut writes = Vec::new();
         let mut queued = Ok(());
         for (page_id, frame) in frames {
-            let Some(guard) = ReadPageGuard::try_new(
-                page_id,
-                Arc::clone(&frame),
-                Arc::clone(&self.replacer),
-                Arc::clone(&self.latch),
-            ) else {
+            let Some(guard) = ReadPageGuard::try_new(page_id, Arc::clone(&frame)) else {
                 busy.push(page_id);
                 continue;
             };
@@ -565,25 +571,29 @@ impl BufferPoolManager {
     }
 
     /// Pins the page's frame for a flush, or returns `None` if the page is not
-    /// in memory. No access is recorded, so flushing does not count as a use
-    /// of the page for the replacement policy.
-    fn pin_for_flush(
-        &self,
-        state: &BufferPoolManagerState,
-        page_id: PageId,
-    ) -> Option<Arc<FrameHeader>> {
-        let &frame_id = state.page_table.get(&page_id)?;
+    /// in memory. Does not touch `usage_count`, so flushing does not count as
+    /// a use for CLOCK-sweep.
+    fn pin_for_flush(&self, page_id: PageId) -> Option<Arc<FrameHeader>> {
+        let shard = self.shard(page_id).read();
+        let &frame_id = shard.get(&page_id)?;
         let frame = self.frame(frame_id);
+        if frame.page_id() != Some(page_id) {
+            return None;
+        }
         frame.pin();
-        self.replacer.set_evictable(frame_id, false);
         Some(Arc::clone(frame))
     }
 
     /// Pin count of the page, or `None` if it is not in memory.
     pub fn get_pin_count(&self, page_id: PageId) -> Option<usize> {
-        let state = self.latch.lock();
-        let &frame_id = state.page_table.get(&page_id)?;
+        let shard = self.shard(page_id).read();
+        let &frame_id = shard.get(&page_id)?;
         Some(self.frame(frame_id).pin_count())
+    }
+
+    fn shard(&self, page_id: PageId) -> &RwLock<HashMap<PageId, FrameId, IntKeys>> {
+        let idx = ((page_id as u32).wrapping_mul(0x9E37_79B1) >> 24) as usize;
+        &self.page_table[idx].0
     }
 
     fn frame(&self, frame_id: FrameId) -> &Arc<FrameHeader> {
@@ -592,10 +602,6 @@ impl BufferPoolManager {
 
     /// Finds or loads the page into a frame and pins it. The caller then
     /// takes the frame latch, which waits for a load in progress to finish.
-    ///
-    /// The buffer pool latch is only held to look up and change the page
-    /// table. A miss that picks a dirty victim writes it back first and then
-    /// starts over, since the page may have been loaded in the meantime.
     fn pin_page(
         &self,
         page_id: PageId,
@@ -611,47 +617,114 @@ impl BufferPoolManager {
             return Err(StorageError::InvalidPageId(page_id));
         }
         loop {
-            let mut state = self.latch.lock();
-
-            if let Some(&frame_id) = state.page_table.get(&page_id) {
-                let frame = self.frame(frame_id);
-                if frame.page_id() == Some(page_id) {
-                    frame.pin();
-                    self.replacer.record_pin(frame_id, page_id, access_type);
-                    return Ok(Arc::clone(frame));
-                }
-                // A load that failed; its loader has not removed it yet.
-                state.page_table.remove(&page_id);
+            if let Some(frame) = self.try_pin_resident(page_id, access_type) {
+                return Ok(frame);
             }
+            match self.claim_frame()? {
+                ClaimedFrame::Clean(frame_id) => {
+                    return self.load_page(page_id, frame_id, access_type, load);
+                }
+                ClaimedFrame::Dirty(frame_id, victim_pid) => {
+                    if let Some(frame_id) = self.write_back_victim(frame_id, victim_pid)? {
+                        return self.load_page(page_id, frame_id, access_type, load);
+                    }
+                }
+            }
+        }
+    }
 
-            let Some(frame_id) = state
-                .free_frames
-                .pop_front()
-                .or_else(|| self.replacer.evict())
-            else {
-                return Err(StorageError::NoFreeFrame);
-            };
-            if self.frame(frame_id).is_dirty() {
-                self.write_back_victim(frame_id, state)?;
+    fn try_pin_resident(
+        &self,
+        page_id: PageId,
+        access_type: AccessType,
+    ) -> Option<Arc<FrameHeader>> {
+        {
+            let shard = self.shard(page_id).read();
+            let &frame_id = shard.get(&page_id)?;
+            let frame = self.frame(frame_id);
+            if frame.page_id() == Some(page_id) {
+                frame.pin();
+                let frame = Arc::clone(frame);
+                drop(shard);
+                frame.touch(access_type);
+                return Some(frame);
+            }
+        }
+        // A load that failed; its loader has not removed it yet.
+        let mut shard = self.shard(page_id).write();
+        if let Some(&frame_id) = shard.get(&page_id) {
+            let frame = self.frame(frame_id);
+            if frame.page_id() == Some(page_id) {
+                frame.pin();
+                let frame = Arc::clone(frame);
+                drop(shard);
+                frame.touch(access_type);
+                return Some(frame);
+            }
+            shard.remove(&page_id);
+        }
+        None
+    }
+
+    fn claim_frame(&self) -> Result<ClaimedFrame> {
+        if let Some(frame_id) = self.free_frames.lock().pop_front() {
+            self.frame(frame_id).pin();
+            return Ok(ClaimedFrame::Clean(frame_id));
+        }
+        let mut hand = self.evict_lock.lock();
+        if let Some(frame_id) = self.free_frames.lock().pop_front() {
+            self.frame(frame_id).pin();
+            return Ok(ClaimedFrame::Clean(frame_id));
+        }
+        let max_steps = (MAX_USAGE as usize + 2) * self.num_frames;
+        for _ in 0..max_steps {
+            let frame_id = *hand as FrameId;
+            *hand = (*hand + 1) % self.num_frames;
+            let frame = self.frame(frame_id);
+            if frame.pin_count() > 0 {
                 continue;
             }
-            return self.load_page(page_id, frame_id, access_type, load, state);
+            if frame.orphaned.load(Ordering::Acquire) {
+                frame.orphaned.store(false, Ordering::Release);
+                frame.usage_count.store(0, Ordering::Release);
+                frame.pin();
+                return Ok(ClaimedFrame::Clean(frame_id));
+            }
+            let usage = frame.usage_count.load(Ordering::Relaxed);
+            if usage > 0 {
+                frame.usage_count.store(usage - 1, Ordering::Relaxed);
+                continue;
+            }
+            let Some(old_pid) = frame.page_id() else {
+                continue;
+            };
+            let mut old_shard = self.shard(old_pid).write();
+            if frame.page_id() != Some(old_pid)
+                || frame.pin_count() > 0
+                || old_shard.get(&old_pid) != Some(&frame_id)
+            {
+                continue;
+            }
+            if frame.is_dirty() {
+                frame.pin();
+                return Ok(ClaimedFrame::Dirty(frame_id, old_pid));
+            }
+            old_shard.remove(&old_pid);
+            frame.pin();
+            frame.set_page_id(None);
+            frame.usage_count.store(0, Ordering::Release);
+            return Ok(ClaimedFrame::Clean(frame_id));
         }
+        Err(StorageError::NoFreeFrame)
     }
 
     /// Writes an evicted dirty frame to disk with only its frame latch held.
     /// The page stays in the page table meanwhile, so nobody can read the
     /// stale copy from disk, and other threads may keep using it. If none
-    /// did, the frame goes on the free list; otherwise the page stays.
-    fn write_back_victim(
-        &self,
-        frame_id: FrameId,
-        state: MutexGuard<'_, BufferPoolManagerState>,
-    ) -> Result<()> {
+    /// did, returns the now-clean, exclusively-owned frame; otherwise leaves
+    /// the page resident.
+    fn write_back_victim(&self, frame_id: FrameId, page_id: PageId) -> Result<Option<FrameId>> {
         let frame = self.frame(frame_id);
-        let page_id = frame.page_id().expect("a dirty frame holds a page");
-        frame.pin();
-        drop(state);
 
         // Only try the latch: our caller may hold other page latches, and
         // waiting here could deadlock with a thread that holds this one and
@@ -663,56 +736,64 @@ impl BufferPoolManager {
             None => Ok(()),
         };
 
-        let mut state = self.latch.lock();
-        let unused = frame.unpin() == Some(0);
-        if unused && !frame.is_dirty() && written.is_ok() {
-            state.page_table.remove(&page_id);
-            // A thread that used the page meanwhile put it back in the
-            // replacer; `remove` ignores it otherwise.
-            self.replacer.set_evictable(frame_id, true);
-            self.replacer.remove(frame_id);
-            frame.reset();
-            state.free_frames.push_front(frame_id);
-        } else {
-            // Keep the page: it changed again, was not written, or another
-            // thread holds it. `evict` took it out of the replacer, and a
-            // flush's pin does not put it back, so it goes back here.
-            self.replacer
-                .record_access(frame_id, page_id, AccessType::Unknown);
-            self.replacer.set_evictable(frame_id, unused);
+        let mut shard = self.shard(page_id).write();
+        if written.is_ok()
+            && frame.pin_count() == 1
+            && !frame.is_dirty()
+            && frame.page_id() == Some(page_id)
+            && shard.get(&page_id) == Some(&frame_id)
+        {
+            shard.remove(&page_id);
+            frame.set_page_id(None);
+            drop(shard);
+            frame.usage_count.store(0, Ordering::Release);
+            return Ok(Some(frame_id));
         }
-        written
+        frame.unpin();
+        drop(shard);
+        written.map(|()| None)
     }
 
-    /// Puts `page_id` in a clean, unpinned frame and reads it from disk.
+    /// Puts `page_id` in an exclusively-owned, clean, pinned frame (`pin_count
+    /// == 1`, `page_id == None`) and reads it from disk.
     ///
     /// The page goes into the page table before the read, with the frame's
-    /// write latch held, and the buffer pool latch is released. Threads that
-    /// want this page pin it and wait on the frame latch; if the read fails,
-    /// they find the frame empty and try again.
+    /// write latch held, and the shard lock is released. Threads that want
+    /// this page pin it and wait on the frame latch; if the read fails, they
+    /// find the frame empty and try again.
     fn load_page(
         &self,
         page_id: PageId,
         frame_id: FrameId,
         access_type: AccessType,
         load: Load,
-        mut state: MutexGuard<'_, BufferPoolManagerState>,
     ) -> Result<Arc<FrameHeader>> {
         let frame = Arc::clone(self.frame(frame_id));
-        if let Some(old_page_id) = frame.page_id() {
-            state.page_table.remove(&old_page_id);
-        }
-        frame.set_page_id(Some(page_id));
-        frame.pin();
-        state.page_table.insert(page_id, frame_id);
-        self.replacer.record_pin(frame_id, page_id, access_type);
-        // Nobody else had the frame pinned, so the latch is free.
-        let mut data = frame.get_data_mut();
-        drop(state);
+        let mut data = {
+            let mut shard = self.shard(page_id).write();
+            if let Some(&existing_id) = shard.get(&page_id) {
+                let existing = self.frame(existing_id);
+                if existing.page_id() == Some(page_id) {
+                    existing.pin();
+                    let existing = Arc::clone(existing);
+                    drop(shard);
+                    frame.unpin();
+                    self.free_frames.lock().push_front(frame_id);
+                    existing.touch(access_type);
+                    return Ok(existing);
+                }
+                shard.remove(&page_id);
+            }
+            frame.set_page_id(Some(page_id));
+            shard.insert(page_id, frame_id);
+            // Exclusively owned until `shard` is dropped, so the latch is free.
+            frame.get_data_mut()
+        };
 
         if load == Load::Zeroed || !self.disk_manager.has_page(page_id) {
             data.fill(0);
             drop(data);
+            frame.touch(access_type);
             return Ok(frame);
         }
         let read = self
@@ -724,6 +805,7 @@ impl BufferPoolManager {
             Ok(bytes) => {
                 data.0 = *bytes;
                 drop(data);
+                frame.touch(access_type);
                 return Ok(frame);
             }
             Err(e) => e,
@@ -732,19 +814,28 @@ impl BufferPoolManager {
         data.fill(0);
         frame.set_page_id(None);
         drop(data);
-        let mut state = self.latch.lock();
-        if state.page_table.get(&page_id) == Some(&frame_id) {
-            state.page_table.remove(&page_id);
+        {
+            let mut shard = self.shard(page_id).write();
+            if shard.get(&page_id) == Some(&frame_id) {
+                shard.remove(&page_id);
+            }
         }
-        // Waiters still pinning it unpin it later, and it is evicted as an
-        // empty frame.
-        if frame.unpin() == Some(0) {
-            self.replacer.set_evictable(frame_id, true);
-            self.replacer.remove(frame_id);
-            state.free_frames.push_back(frame_id);
+        {
+            let _evict = self.evict_lock.lock();
+            if frame.unpin() == Some(0) {
+                frame.usage_count.store(0, Ordering::Release);
+                self.free_frames.lock().push_back(frame_id);
+            } else {
+                frame.orphaned.store(true, Ordering::Release);
+            }
         }
         Err(err)
     }
+}
+
+enum ClaimedFrame {
+    Clean(FrameId),
+    Dirty(FrameId, PageId),
 }
 
 /// How `pin_page` fills a frame for a page not in memory.
@@ -1054,7 +1145,11 @@ mod tests {
         }
         // Stall the page flushed first. Pages on other disk queues must still
         // be written.
-        let first = *bpm.latch.lock().page_table.keys().next().unwrap();
+        let first = bpm
+            .page_table
+            .iter()
+            .find_map(|shard| shard.0.read().keys().next().copied())
+            .unwrap();
         let queue = |pid: PageId| pid as usize % DEFAULT_NUM_WORKERS;
         let others = pids.iter().filter(|&&p| queue(p) != queue(first)).count();
         let stall = stall_io(&dm, first);
@@ -1318,5 +1413,78 @@ mod tests {
             .map(|&pid| counter(bpm.read_page(pid, AccessType::Unknown).get_data()))
             .sum();
         assert_eq!(total, 4 * 500);
+    }
+
+    #[test]
+    fn clock_sweep_is_scan_resistant_and_protects_hot_pages() {
+        let (_dir, dm, bpm) = setup(3);
+        let hot = bpm.new_page();
+        let cold1 = bpm.new_page();
+        let cold2 = bpm.new_page();
+        let scan = bpm.new_page();
+
+        write_bytes(&bpm, hot, b"hot!");
+        write_bytes(&bpm, cold1, b"cld1");
+        write_bytes(&bpm, cold2, b"cld2");
+        bpm.flush_all_pages().unwrap();
+
+        // Warm `hot` up to MAX_USAGE while keeping `cold1`/`cold2` at low usage.
+        for _ in 0..MAX_USAGE {
+            drop(bpm.read_page(hot, AccessType::Lookup));
+        }
+        // Repeated scan touches on `cold1` must not raise its usage past 1.
+        for _ in 0..MAX_USAGE {
+            drop(bpm.read_page(cold1, AccessType::Scan));
+        }
+
+        let reads_before = dm.num_reads();
+        drop(bpm.read_page(scan, AccessType::Scan));
+        // `hot` must still be resident (no disk read required).
+        assert_eq!(read_bytes(&bpm, hot, 4), b"hot!");
+        assert_eq!(dm.num_reads(), reads_before);
+    }
+
+    #[test]
+    fn concurrent_pin_unpin_evict_stress() {
+        let (_dir, _dm, bpm) = setup(16);
+        let pids: Vec<_> = (0..128).map(|_| bpm.new_page()).collect();
+        for &pid in &pids {
+            write_bytes(&bpm, pid, &(pid as u64).to_le_bytes());
+        }
+        let (bpm, pids) = (&bpm, &pids);
+
+        thread::scope(|s| {
+            for t in 0..8 {
+                s.spawn(move || {
+                    for round in 0..400usize {
+                        let pid = pids[(t * 29 + round * 11) % pids.len()];
+                        let access = if round % 4 == 0 {
+                            AccessType::Scan
+                        } else {
+                            AccessType::Lookup
+                        };
+                        if round % 7 == 0 {
+                            add_one(bpm, pid);
+                        } else {
+                            let guard = bpm.read_page(pid, access);
+                            let _ = counter(guard.get_data());
+                        }
+                    }
+                });
+            }
+        });
+
+        let expected_adds: u64 = (0..8)
+            .map(|_| (0..400usize).filter(|r| r % 7 == 0).count() as u64)
+            .sum();
+        let initial_sum: u64 = pids.iter().map(|&pid| pid as u64).sum();
+        let actual_sum: u64 = pids
+            .iter()
+            .map(|&pid| counter(bpm.read_page(pid, AccessType::Unknown).get_data()))
+            .sum();
+        assert_eq!(actual_sum, initial_sum + expected_adds);
+        for &pid in pids {
+            assert_eq!(bpm.get_pin_count(pid).unwrap_or(0), 0);
+        }
     }
 }

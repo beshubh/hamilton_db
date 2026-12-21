@@ -1,16 +1,10 @@
 use std::sync::Arc;
 
 use common::{Lsn, PageId};
-use parking_lot::Mutex;
 use zerocopy::{FromBytes, Immutable, KnownLayout};
 
 use crate::{
-    buffer::{
-        arc_replacer::ArcReplacer,
-        buffer_pool_manager::{
-            BpmLatch, BufferPoolManagerState, FrameHeader, FrameReadLatch, FrameWriteLatch,
-        },
-    },
+    buffer::buffer_pool_manager::{FrameHeader, FrameReadLatch, FrameWriteLatch},
     disk::disk_scheduler::{DiskFuture, DiskScheduler},
     error::Result,
     page::{
@@ -32,20 +26,13 @@ use crate::{
 pub struct ReadPageGuard {
     page_id: PageId,
     frame: Arc<FrameHeader>,
-    replacer: Arc<ArcReplacer>,
-    bpm_latch: BpmLatch,
     /// `Some` until `drop`, which releases it before unpinning.
     latch: Option<FrameReadLatch>,
 }
 
 impl ReadPageGuard {
     /// Blocks until the frame's latch can be taken in shared mode.
-    pub(crate) fn new(
-        page_id: PageId,
-        frame: Arc<FrameHeader>,
-        replacer: Arc<ArcReplacer>,
-        bpm_latch: BpmLatch,
-    ) -> Self {
+    pub(crate) fn new(page_id: PageId, frame: Arc<FrameHeader>) -> Self {
         debug_assert!(
             frame.pin_count() > 0,
             "frame must be pinned before guarding it"
@@ -54,29 +41,20 @@ impl ReadPageGuard {
         Self {
             page_id,
             frame,
-            replacer,
-            bpm_latch,
             latch,
         }
     }
 
     /// Like `new`, but returns `None` instead of waiting if a writer holds
     /// the latch. The frame is unpinned then.
-    pub(crate) fn try_new(
-        page_id: PageId,
-        frame: Arc<FrameHeader>,
-        replacer: Arc<ArcReplacer>,
-        bpm_latch: BpmLatch,
-    ) -> Option<Self> {
+    pub(crate) fn try_new(page_id: PageId, frame: Arc<FrameHeader>) -> Option<Self> {
         let Some(latch) = frame.try_get_data() else {
-            unpin_frame(&frame, &replacer, &bpm_latch);
+            frame.unpin();
             return None;
         };
         Some(Self {
             page_id,
             frame,
-            replacer,
-            bpm_latch,
             latch: Some(latch),
         })
     }
@@ -148,7 +126,7 @@ impl PendingFlush {
 impl Drop for ReadPageGuard {
     fn drop(&mut self) {
         drop(self.latch.take());
-        unpin_frame(&self.frame, &self.replacer, &self.bpm_latch);
+        self.frame.unpin();
     }
 }
 
@@ -160,20 +138,13 @@ impl Drop for ReadPageGuard {
 pub struct WritePageGuard {
     page_id: PageId,
     frame: Arc<FrameHeader>,
-    replacer: Arc<ArcReplacer>,
-    bpm_latch: BpmLatch,
     /// `Some` until `drop`, which releases it before unpinning.
     latch: Option<FrameWriteLatch>,
 }
 
 impl WritePageGuard {
     /// Blocks until the frame's latch can be taken in exclusive mode.
-    pub(crate) fn new(
-        page_id: PageId,
-        frame: Arc<FrameHeader>,
-        replacer: Arc<ArcReplacer>,
-        bpm_latch: BpmLatch,
-    ) -> Self {
+    pub(crate) fn new(page_id: PageId, frame: Arc<FrameHeader>) -> Self {
         debug_assert!(
             frame.pin_count() > 0,
             "frame must be pinned before guarding it"
@@ -182,8 +153,6 @@ impl WritePageGuard {
         Self {
             page_id,
             frame,
-            replacer,
-            bpm_latch,
             latch,
         }
     }
@@ -242,7 +211,7 @@ impl WritePageGuard {
 impl Drop for WritePageGuard {
     fn drop(&mut self) {
         drop(self.latch.take());
-        unpin_frame(&self.frame, &self.replacer, &self.bpm_latch);
+        self.frame.unpin();
     }
 }
 
@@ -287,23 +256,6 @@ fn cast_error<T>() -> String {
     )
 }
 
-/// Drops one pin. Done under the buffer pool latch so that "pin count hit 0"
-/// and "mark evictable" happen together: otherwise another thread could pin
-/// the frame in between and we would mark a pinned frame evictable.
-///
-/// Called after the frame latch is released, so this never holds the frame
-/// latch while waiting for the buffer pool latch.
-fn unpin_frame(
-    frame: &FrameHeader,
-    replacer: &ArcReplacer,
-    bpm_latch: &Mutex<BufferPoolManagerState>,
-) {
-    let _bpm = bpm_latch.lock();
-    if frame.unpin() == Some(0) {
-        replacer.set_evictable(frame.frame_id(), true);
-    }
-}
-
 /// Writes the page to disk if it is dirty, then marks it clean. Returns
 /// whether it was dirty. `data` must be the frame's data seen through its
 /// latch, held until this returns, so no writer can change the page between
@@ -345,7 +297,6 @@ fn queue_write(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buffer::arc_replacer::AccessType;
     use crate::disk::disk_manager::DiskManager;
     use crate::disk::fs::OsFs;
     use crate::page::page_header::PageHeader;
@@ -368,8 +319,6 @@ mod tests {
     struct Fixture {
         _dir: TempDir,
         frame: Arc<FrameHeader>,
-        replacer: Arc<ArcReplacer>,
-        bpm_latch: BpmLatch,
         disk_scheduler: Arc<DiskScheduler>,
         log: Log,
     }
@@ -384,13 +333,9 @@ mod tests {
             let log = Log::open(Arc::new(OsFs), log_path, SEGMENT_SIZE).unwrap();
             let frame = Arc::new(FrameHeader::new(0));
             frame.set_page_id(Some(PAGE));
-            let replacer = Arc::new(ArcReplacer::new(4));
-            replacer.record_access(0, PAGE, AccessType::Unknown);
             Self {
                 _dir: dir,
                 frame,
-                replacer,
-                bpm_latch: Arc::new(Mutex::new(BufferPoolManagerState::default())),
                 disk_scheduler: Arc::new(DiskScheduler::new(dm)),
                 log,
             }
@@ -399,22 +344,12 @@ mod tests {
         /// Pins the frame and guards it, as the buffer pool would.
         fn read(&self) -> ReadPageGuard {
             self.frame.pin();
-            ReadPageGuard::new(
-                PAGE,
-                Arc::clone(&self.frame),
-                Arc::clone(&self.replacer),
-                Arc::clone(&self.bpm_latch),
-            )
+            ReadPageGuard::new(PAGE, Arc::clone(&self.frame))
         }
 
         fn write(&self) -> WritePageGuard {
             self.frame.pin();
-            WritePageGuard::new(
-                PAGE,
-                Arc::clone(&self.frame),
-                Arc::clone(&self.replacer),
-                Arc::clone(&self.bpm_latch),
-            )
+            WritePageGuard::new(PAGE, Arc::clone(&self.frame))
         }
     }
 
@@ -477,18 +412,15 @@ mod tests {
     }
 
     #[test]
-    fn drop_unpins_and_last_guard_makes_evictable() {
+    fn drop_unpins_frame() {
         let f = Fixture::new();
         let r1 = f.read();
         let r2 = f.read();
         drop(r1);
         assert_eq!(f.frame.pin_count(), 1);
-        assert_eq!(f.replacer.size(), 0);
 
         drop(r2);
         assert_eq!(f.frame.pin_count(), 0);
-        assert_eq!(f.replacer.size(), 1);
-        assert_eq!(f.replacer.evict(), Some(0));
     }
 
     #[test]
