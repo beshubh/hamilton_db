@@ -112,6 +112,55 @@ rm shop.db shop.meta shop.log.*
 If you delete only `shop.db`, the stale `shop.meta` makes the next start fail
 with "page 0 is not a catalog header page".
 
+## Benchmarks
+
+Two-machine OLTP benchmarks ([`benchmarks/`](benchmarks/README.md)) run over a
+private network (~0.38 ms RTT) between a dedicated 16-core AMD EPYC-Milan
+server (61 GiB RAM, 15 GiB buffer pool, local NVMe with `256 µs` avg / `297 µs`
+p50 `fdatasync`) and a separate 16-vCPU client machine. Every write transaction
+flushes to the WAL before acknowledging commit.
+
+- **Single-row OLTP ([go-ycsb](https://github.com/pingcap/go-ycsb)):** 10M rows
+  (10 × 100-byte fields), zipfian key distribution, 120 s per thread count
+  after a 30 s warmup across `read_only` (100% read), `read_heavy` (80% read /
+  20% update), `write_heavy` (20% read / 80% update), `update_only` (100%
+  update), and `insert_only` (100% insert), plus the initial 10M-row `load` at
+  64 threads.
+- **Conflicting multi-statement transfers (`pgbench`):** 64 clients running
+  `BEGIN; UPDATE a; UPDATE b; COMMIT` (`transfer.sql`) over the first `hot`
+  accounts out of 1M, retrying up to 10 times on SQLSTATE `40001`, checking
+  `sum(balance) = 0` after every run.
+
+### Throughput (ops/s) by client threads
+
+| Workload | 1 | 8 | 32 | 64 | 128 | 256 | Peak `commits/sync` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `load` (10M rows) | — | — | — | 53,005 | — | — | 13.96 |
+| `read_only` | 3,588 | 27,871 | 83,176 | 101,044 | 111,467 | 115,584 | — |
+| `read_heavy` | 3,182 | 23,031 | 70,302 | 93,107 | 106,139 | 107,999 | 6.68 |
+| `write_heavy` | 2,500 | 14,605 | 41,316 | 51,335 | 51,189 | 51,104 | 12.24 |
+| `update_only` | 2,376 | 13,168 | 36,303 | 45,131 | 44,595 | 44,220 | 12.86 |
+| `insert_only` | 2,244 | 13,502 | 40,788 | 58,069 | 61,649 | 60,757 | 19.84 |
+
+![Throughput by client threads](assets/benchmarks/throughput.png)
+
+![p99 latency by client threads](assets/benchmarks/latency.png)
+
+### Conflicting transfers (`pgbench`, 64 clients, `max_tries=10`)
+
+Fewer `hot` accounts means heavier contention on the same rows. Every run
+preserved `sum(balance) = 0`.
+
+| `hot` accounts | commits/s | failed | retried | retries / commit | avg latency (ms) | `sum(balance)` |
+|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 2,190 | 58.33% | 93.39% | 16.33 | 7.83 | 0 |
+| 100 | 12,577 | 2.77% | 57.14% | 1.77 | 4.62 | 0 |
+| 1,000 | 27,904 | 0.05% | 11.13% | 0.14 | 2.28 | 0 |
+| 10,000 | 30,410 | 0.00% | 1.25% | 0.01 | 2.10 | 0 |
+| 1,000,000 | 30,996 | 0.00% | 0.01% | 0.00 | 2.06 | 0 |
+
+![Conflicting transfers throughput and failure rate](assets/benchmarks/conflict.png)
+
 ## Testing
 
 ```sh
