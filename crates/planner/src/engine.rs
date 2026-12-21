@@ -40,17 +40,20 @@
 //!
 //! A commit that wrote rows returns once its `Commit` record is durable.
 
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use catalog::{Catalog, CatalogError};
-use common::{Column, DataType, TxnId, Value};
+use common::hash::IntKeys;
+use common::{Column, DataType, Rid, TxnId, Value};
 use execution::ExecutionError;
 use execution::execution_context::{ExecutionContext, ExecutionSettings};
 use execution::executors::{Executor, create_executor, lock_tables};
 use execution::plans::AbstractPlanNode;
+use parking_lot::{Condvar, Mutex};
 use parser::{ParseError, Statement};
 use storage::StorageError;
 use storage::concurrency::transaction::{Transaction, TransactionState};
@@ -133,6 +136,7 @@ pub type Result<T, E = EngineError> = std::result::Result<T, E>;
 pub struct ExecutionEngine {
     catalog: Arc<Catalog>,
     txn_manager: Arc<TransactionManager>,
+    row_queue: Arc<RowQueue>,
     settings: ExecutionSettings,
     batch_size: usize,
     conflict_timeout: Duration,
@@ -154,6 +158,7 @@ impl ExecutionEngine {
         Self {
             catalog,
             txn_manager: Arc::new(txn_manager),
+            row_queue: Arc::new(RowQueue::new()),
             settings: ExecutionSettings::default(),
             batch_size: DEFAULT_BATCH_SIZE,
             conflict_timeout: DEFAULT_CONFLICT_TIMEOUT,
@@ -168,6 +173,7 @@ impl ExecutionEngine {
         Self {
             catalog: Arc::clone(&self.catalog),
             txn_manager: Arc::clone(&self.txn_manager),
+            row_queue: Arc::clone(&self.row_queue),
             settings: self.settings,
             batch_size: self.batch_size,
             conflict_timeout: self.conflict_timeout,
@@ -328,12 +334,11 @@ impl ExecutionEngine {
             let plan = planner.plan(bound)?;
             return self.run_plan(txn, &plan, bound);
         }
+        let mut plan = planner.plan(bound)?;
         let deadline = Instant::now() + self.conflict_timeout;
         let mut attempt = 0;
+        let mut row_guard: Option<RowGuard<'_>> = None;
         loop {
-            // A DROP INDEX that committed since the last attempt may have
-            // taken an index the old plan used.
-            let plan = planner.plan(bound)?;
             let txn = self.txn_manager.begin();
             let result = self
                 .run_plan(&txn, &plan, bound)
@@ -344,16 +349,32 @@ impl ExecutionEngine {
                 // conflict with them.
                 return result;
             }
-            let conflict = match &result {
-                Err(err) => conflict(err),
-                Ok(_) => None,
+            let Some(conflict) = result.as_ref().err().and_then(conflict) else {
+                return result;
             };
-            match conflict {
-                Some(conflict) if self.wait_to_retry(txn.tid(), conflict, attempt, deadline) => {
-                    attempt += 1;
-                }
-                _ => return result,
+            if self.conflict_timeout.is_zero() || Instant::now() >= deadline {
+                return result;
             }
+            if let Conflict::Row { rid, .. } = conflict {
+                if row_guard.as_ref().is_some_and(|g| g.rid != rid) {
+                    row_guard = None;
+                }
+                if row_guard.is_none() {
+                    row_guard = self.row_queue.acquire(rid, deadline);
+                    if row_guard.is_none() {
+                        return result;
+                    }
+                }
+            } else {
+                row_guard = None;
+            }
+            if !self.wait_to_retry(txn.tid(), conflict, attempt, deadline, row_guard.is_some()) {
+                return result;
+            }
+            if matches!(conflict, Conflict::StalePlan | Conflict::ChangedSince(_)) {
+                plan = planner.plan(bound)?;
+            }
+            attempt += 1;
         }
     }
 
@@ -366,13 +387,16 @@ impl ExecutionEngine {
         conflict: Conflict,
         attempt: u32,
         deadline: Instant,
+        has_row_guard: bool,
     ) -> bool {
         // An older transaction holds a row the statement needs, or wrote one
         // it must see, and only its end changes that. A newer one is still
         // older than the retry's Tid, which gets past it at once. A table
         // lock is held until its holder ends, however new.
         let wait_for = match conflict {
-            Conflict::Row(other) => Some(other).filter(|&other| other < tid),
+            Conflict::Row { other, .. } | Conflict::ChangedSince(other) => {
+                Some(other).filter(|&other| other < tid)
+            }
             Conflict::Lock(other) => Some(other),
             Conflict::StalePlan => None,
         };
@@ -381,10 +405,13 @@ impl ExecutionEngine {
         {
             return false;
         }
-        // Conflicting again means others keep getting in first. A commit
-        // takes about one log sync, so the wait is microseconds, jittered so
-        // that the ones that lost a race don't all come back at once.
-        if attempt > 0 {
+        if has_row_guard {
+            if wait_for.is_none() && attempt > 0 {
+                let max: u64 = 25 << (attempt - 1).min(4);
+                let backoff = Duration::from_micros(max / 2 + tid % (max / 2));
+                thread::sleep(backoff.min(deadline.saturating_duration_since(Instant::now())));
+            }
+        } else if attempt > 0 {
             let max: u64 = 50 << attempt.min(6);
             let backoff = Duration::from_micros(max / 2 + tid % (max / 2));
             thread::sleep(backoff.min(deadline.saturating_duration_since(Instant::now())));
@@ -491,28 +518,252 @@ impl Drop for ExecutionEngine {
 #[derive(Clone, Copy)]
 enum Conflict {
     /// A transaction holding or having written a row.
-    Row(TxnId),
+    Row { rid: Rid, other: TxnId },
     /// A transaction holding a table lock.
     Lock(TxnId),
+    /// A DDL change committed since the statement was planned.
+    ChangedSince(TxnId),
     /// A plan naming an index dropped since it was made.
     StalePlan,
 }
 
 fn conflict(err: &EngineError) -> Option<Conflict> {
     match err {
-        EngineError::Execution(ExecutionError::Storage(StorageError::Conflict {
-            other, ..
-        })) => Some(Conflict::Row(*other)),
+        EngineError::Execution(ExecutionError::Storage(StorageError::Conflict { rid, other })) => {
+            Some(Conflict::Row {
+                rid: *rid,
+                other: *other,
+            })
+        }
         EngineError::Execution(ExecutionError::Catalog(CatalogError::LockConflict {
             other,
             ..
         })) => Some(Conflict::Lock(*other)),
-        // Ended already, and older than the retry.
         EngineError::Execution(ExecutionError::Catalog(CatalogError::ChangedSince {
             other,
             ..
-        })) => Some(Conflict::Row(*other)),
+        })) => Some(Conflict::ChangedSince(*other)),
         EngineError::Execution(ExecutionError::IndexNotFound(_)) => Some(Conflict::StalePlan),
         _ => None,
+    }
+}
+
+const ROW_QUEUE_SHARDS: usize = 128;
+
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+type RowWaiter = Arc<(Mutex<bool>, Condvar)>;
+type RowShardMap = HashMap<Rid, VecDeque<RowWaiter>, IntKeys>;
+
+struct RowQueue {
+    shards: Box<[CachePadded<Mutex<RowShardMap>>]>,
+}
+
+struct RowGuard<'a> {
+    queue: &'a RowQueue,
+    rid: Rid,
+}
+
+impl RowQueue {
+    fn new() -> Self {
+        let shards = (0..ROW_QUEUE_SHARDS)
+            .map(|_| CachePadded(Mutex::new(HashMap::with_hasher(IntKeys))))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { shards }
+    }
+
+    fn shard(&self, rid: Rid) -> &Mutex<RowShardMap> {
+        let key = ((rid.page_id as u32 as u64) << 16) | u64::from(rid.slot);
+        let h = (key ^ (key >> 16)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let idx = ((h >> (u64::BITS - ROW_QUEUE_SHARDS.trailing_zeros())) as usize)
+            & (ROW_QUEUE_SHARDS - 1);
+        &self.shards[idx].0
+    }
+
+    fn acquire(&self, rid: Rid, deadline: Instant) -> Option<RowGuard<'_>> {
+        let mut shard = self.shard(rid).lock();
+        if let Some(queue) = shard.get_mut(&rid) {
+            let waiter = Arc::new((Mutex::new(false), Condvar::new()));
+            queue.push_back(Arc::clone(&waiter));
+            drop(shard);
+
+            let mut granted = waiter.0.lock();
+            while !*granted {
+                if waiter.1.wait_until(&mut granted, deadline).timed_out() {
+                    // Preserve lock order: always shard -> waiter.0.
+                    drop(granted);
+                    let mut shard = self.shard(rid).lock();
+                    let was_granted = *waiter.0.lock();
+                    if was_granted {
+                        Self::release_locked(&mut shard, rid);
+                    } else if let Some(queue) = shard.get_mut(&rid)
+                        && let Some(pos) = queue.iter().position(|w| Arc::ptr_eq(w, &waiter))
+                    {
+                        queue.remove(pos);
+                    }
+                    return None;
+                }
+            }
+            return Some(RowGuard { queue: self, rid });
+        }
+        shard.insert(rid, VecDeque::new());
+        drop(shard);
+        Some(RowGuard { queue: self, rid })
+    }
+
+    fn release_locked(shard: &mut RowShardMap, rid: Rid) {
+        if let Some(queue) = shard.get_mut(&rid) {
+            if let Some(next) = queue.pop_front() {
+                *next.0.lock() = true;
+                next.1.notify_one();
+            } else {
+                shard.remove(&rid);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn waiter_count(&self, rid: Rid) -> usize {
+        self.shard(rid).lock().get(&rid).map_or(0, VecDeque::len)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.shards.iter().all(|s| s.0.lock().is_empty())
+    }
+}
+
+impl Drop for RowGuard<'_> {
+    fn drop(&mut self) {
+        let mut shard = self.queue.shard(self.rid).lock();
+        RowQueue::release_locked(&mut shard, self.rid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn wait_for_waiters(queue: &RowQueue, rid: Rid, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while queue.waiter_count(rid) != expected {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected} waiters (got {})",
+                queue.waiter_count(rid)
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn row_queue_is_fifo_and_cleans_up_on_timeout() {
+        let queue = Arc::new(RowQueue::new());
+        let rid = Rid::new(7, 3);
+        let order = Arc::new(Mutex::new(Vec::new()));
+
+        let guard0 = queue
+            .acquire(rid, Instant::now() + Duration::from_secs(5))
+            .expect("uncontended acquire succeeds");
+
+        let spawn_waiter = |id: usize, timeout: Duration| {
+            let queue = Arc::clone(&queue);
+            let order = Arc::clone(&order);
+            thread::spawn(move || {
+                let guard = queue.acquire(rid, Instant::now() + timeout);
+                if let Some(_guard) = guard {
+                    order.lock().push(id);
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+
+        let t1 = spawn_waiter(1, Duration::from_secs(5));
+        wait_for_waiters(&queue, rid, 1);
+
+        let t2 = spawn_waiter(2, Duration::from_secs(5));
+        wait_for_waiters(&queue, rid, 2);
+
+        let t3 = spawn_waiter(3, Duration::from_millis(50));
+        wait_for_waiters(&queue, rid, 3);
+        assert!(!t3.join().unwrap(), "waiter 3 should time out");
+        assert_eq!(queue.waiter_count(rid), 2);
+
+        let t4 = spawn_waiter(4, Duration::from_secs(5));
+        wait_for_waiters(&queue, rid, 3);
+
+        drop(guard0);
+
+        assert!(t1.join().unwrap());
+        assert!(t2.join().unwrap());
+        assert!(t4.join().unwrap());
+
+        assert_eq!(*order.lock(), vec![1, 2, 4]);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn hot_row_autocommit_updates_all_succeed_without_starvation() {
+        const THREADS: usize = 16;
+        const UPDATES_PER_THREAD: usize = 20;
+
+        let dir = TempDir::new().unwrap();
+        let bpm = storage::open(dir.path().join("test.db"), 64).unwrap().bpm;
+        let catalog = Arc::new(Catalog::open(bpm).unwrap());
+        let mut engine = ExecutionEngine::new(catalog);
+
+        engine
+            .execute_sql("CREATE TABLE counter (id INT PRIMARY KEY, n INT)")
+            .unwrap();
+        engine
+            .execute_sql("INSERT INTO counter VALUES (1, 0)")
+            .unwrap();
+
+        let sessions: Vec<_> = (0..THREADS).map(|_| engine.session()).collect();
+        let start = Barrier::new(THREADS);
+        thread::scope(|s| {
+            for mut session in sessions {
+                let start = &start;
+                s.spawn(move || {
+                    let stmt = session
+                        .parse("UPDATE counter SET n = n + 1 WHERE id = 1")
+                        .unwrap()
+                        .remove(0);
+                    start.wait();
+                    for _ in 0..UPDATES_PER_THREAD {
+                        let out = session.execute(&stmt).unwrap();
+                        assert_eq!(
+                            out,
+                            Output::Count {
+                                command: "UPDATE",
+                                count: 1,
+                            }
+                        );
+                    }
+                });
+            }
+        });
+
+        let out = engine
+            .execute_sql("SELECT n FROM counter WHERE id = 1")
+            .unwrap();
+        match out.as_slice() {
+            [Output::Rows { rows, .. }] => {
+                assert_eq!(
+                    rows,
+                    &[vec![Value::Int((THREADS * UPDATES_PER_THREAD) as i32)]]
+                );
+            }
+            other => panic!("unexpected output: {other:?}"),
+        }
+        assert!(engine.row_queue.is_empty());
     }
 }
