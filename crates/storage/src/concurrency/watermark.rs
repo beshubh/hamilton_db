@@ -34,16 +34,59 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::time::Instant;
 
 use common::{INVALID_TXN_ID, TXN_UNCOMMITTED_BIT, TxnId};
 use parking_lot::{Condvar, Mutex};
 
 const SHARDS: usize = 64;
+const WAITER_SHARDS: usize = 64;
 
 #[repr(align(128))]
 struct CachePadded<T>(T);
+
+struct ActiveShard {
+    len: AtomicUsize,
+    tids: Mutex<Vec<TxnId>>,
+}
+
+impl ActiveShard {
+    fn new() -> Self {
+        Self {
+            len: AtomicUsize::new(0),
+            tids: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+struct WaitState {
+    ended: AtomicBool,
+    cv: Condvar,
+}
+
+impl WaitState {
+    fn new() -> Self {
+        Self {
+            ended: AtomicBool::new(false),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+struct WaiterShard {
+    count: AtomicUsize,
+    map: Mutex<HashMap<TxnId, Arc<WaitState>>>,
+}
+
+impl WaiterShard {
+    fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            map: Mutex::new(HashMap::new()),
+        }
+    }
+}
 
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
@@ -56,10 +99,19 @@ fn my_shard() -> usize {
     SHARD.with(|&s| s)
 }
 
-fn remove_from_shard(shard: &Mutex<Vec<TxnId>>, tid: TxnId) -> bool {
-    let mut active = shard.lock();
+#[inline]
+fn waiter_shard(tid: TxnId) -> usize {
+    (tid as usize) % WAITER_SHARDS
+}
+
+fn remove_from_shard(shard: &ActiveShard, tid: TxnId) -> bool {
+    if shard.len.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut active = shard.tids.lock();
     if let Some(pos) = active.iter().position(|&t| t == tid) {
         active.swap_remove(pos);
+        shard.len.store(active.len(), Ordering::Release);
         true
     } else {
         false
@@ -83,12 +135,11 @@ impl Drop for WaiterGuard<'_> {
 
 /// Allocates Tids and tracks which are active, to give the watermark.
 ///
-/// Lock order: `waiters` before any shard; at most one shard is held at a time.
+/// Lock order: a waiter shard before any active shard; at most one of each is held at a time.
 pub struct Watermark {
     next: AtomicU64,
-    shards: Box<[CachePadded<Mutex<Vec<TxnId>>>]>,
-    waiter_count: AtomicUsize,
-    waiters: Mutex<HashMap<TxnId, Arc<Condvar>>>,
+    shards: Box<[CachePadded<ActiveShard>]>,
+    waiters: Box<[CachePadded<WaiterShard>]>,
 }
 
 impl Watermark {
@@ -101,14 +152,16 @@ impl Watermark {
             next < TXN_UNCOMMITTED_BIT,
             "the first Tid {next} has the top bit set"
         );
-        let shards = std::iter::repeat_with(|| CachePadded(Mutex::new(Vec::new())))
+        let shards = std::iter::repeat_with(|| CachePadded(ActiveShard::new()))
             .take(SHARDS)
+            .collect();
+        let waiters = std::iter::repeat_with(|| CachePadded(WaiterShard::new()))
+            .take(WAITER_SHARDS)
             .collect();
         Self {
             next: AtomicU64::new(next),
             shards,
-            waiter_count: AtomicUsize::new(0),
-            waiters: Mutex::new(HashMap::new()),
+            waiters,
         }
     }
 
@@ -118,13 +171,15 @@ impl Watermark {
     pub fn begin(&self) -> TxnId {
         // Holding the shard lock across `fetch_add` ensures any `get` that sees
         // `next > tid` cannot scan this shard before `tid` is pushed.
-        let mut shard = self.shards[my_shard()].0.lock();
+        let shard = &self.shards[my_shard()].0;
+        let mut active = shard.tids.lock();
         let tid = self.next.fetch_add(1, Ordering::AcqRel);
         assert!(
             tid < TXN_UNCOMMITTED_BIT - 1,
             "transaction ids are exhausted"
         );
-        shard.push(tid);
+        active.push(tid);
+        shard.len.store(active.len(), Ordering::Release);
         tid
     }
 
@@ -145,38 +200,58 @@ impl Watermark {
         assert!(removed, "transaction {tid} is not active");
 
         // Pairs with the SeqCst fence in `wait_for_end` so a concurrent waiter
-        // cannot see `tid` active while we observe `waiter_count == 0`.
+        // cannot see `tid` active while we observe `ws.count == 0`.
         fence(Ordering::SeqCst);
-        if self.waiter_count.load(Ordering::Relaxed) > 0 {
-            let cv = self.waiters.lock().remove(&tid);
-            if let Some(cv) = cv {
-                cv.notify_all();
+        let ws = &self.waiters[waiter_shard(tid)].0;
+        if ws.count.load(Ordering::Relaxed) > 0 {
+            let state = {
+                let mut map = ws.map.lock();
+                let state = map.remove(&tid);
+                if let Some(ref state) = state {
+                    // Store `ended` under `ws.map` so no waiter can miss it before parking.
+                    state.ended.store(true, Ordering::Release);
+                }
+                state
+            };
+            if let Some(state) = state {
+                state.cv.notify_all();
             }
         }
     }
 
     fn is_active(&self, tid: TxnId) -> bool {
-        self.shards
-            .iter()
-            .any(|shard| shard.0.lock().contains(&tid))
+        self.shards.iter().any(|shard| {
+            if shard.0.len.load(Ordering::Acquire) == 0 {
+                return false;
+            }
+            shard.0.tids.lock().contains(&tid)
+        })
     }
 
     /// Blocks until `tid` is not active, or until `deadline`. Returns
     /// whether it has ended. A Tid never handed out counts as ended.
     pub fn wait_for_end(&self, tid: TxnId, deadline: Instant) -> bool {
-        let mut waiters = self.waiters.lock();
-        let _guard = WaiterGuard::new(&self.waiter_count);
+        if tid == INVALID_TXN_ID || tid >= self.next.load(Ordering::Acquire) {
+            return true;
+        }
+        let ws = &self.waiters[waiter_shard(tid)].0;
+        let mut map = ws.map.lock();
+        let _guard = WaiterGuard::new(&ws.count);
         fence(Ordering::SeqCst);
-        while self.is_active(tid) {
-            let cv = Arc::clone(waiters.entry(tid).or_default());
-            if cv.wait_until(&mut waiters, deadline).timed_out() {
-                drop(cv);
-                if let Entry::Occupied(entry) = waiters.entry(tid)
+        if !self.is_active(tid) {
+            return true;
+        }
+        let state = Arc::clone(map.entry(tid).or_insert_with(|| Arc::new(WaitState::new())));
+        while !state.ended.load(Ordering::Acquire) {
+            if state.cv.wait_until(&mut map, deadline).timed_out() {
+                let done = state.ended.load(Ordering::Acquire);
+                drop(state);
+                if let Entry::Occupied(entry) = map.entry(tid)
                     && Arc::strong_count(entry.get()) == 1
                 {
                     entry.remove();
                 }
-                return !self.is_active(tid);
+                return done;
             }
         }
         true
@@ -191,7 +266,8 @@ impl Watermark {
     pub fn get(&self) -> TxnId {
         let mut min = self.next.load(Ordering::Acquire);
         for shard in &self.shards {
-            let active = shard.0.lock();
+            // Must lock every shard to wait for any `begin` that already advanced `next`.
+            let active = shard.0.tids.lock();
             if let Some(&m) = active.iter().min() {
                 min = min.min(m);
             }
@@ -208,6 +284,18 @@ mod tests {
 
     use super::*;
 
+    fn assert_clean_state(wm: &Watermark) {
+        for shard in &wm.waiters {
+            assert!(shard.0.map.lock().is_empty());
+            assert_eq!(shard.0.count.load(Ordering::Relaxed), 0);
+        }
+        for shard in &wm.shards {
+            let tids = shard.0.tids.lock();
+            assert_eq!(shard.0.len.load(Ordering::Relaxed), tids.len());
+            assert!(tids.is_empty());
+        }
+    }
+
     #[test]
     fn cross_thread_end_removes_active_tid() {
         let wm = Arc::new(Watermark::new(1));
@@ -223,6 +311,7 @@ mod tests {
         thread::spawn(move || wm_clone.end(t2)).join().unwrap();
         assert_eq!(wm.get(), 3);
         assert_eq!(wm.next(), 3);
+        assert_clean_state(&wm);
     }
 
     #[test]
@@ -230,9 +319,37 @@ mod tests {
         let wm = Watermark::new(1);
         let tid = wm.begin();
         assert!(!wm.wait_for_end(tid, Instant::now() + Duration::from_millis(5)));
-        assert!(wm.waiters.lock().is_empty());
-        assert_eq!(wm.waiter_count.load(Ordering::Relaxed), 0);
+        let ws = &wm.waiters[waiter_shard(tid)].0;
+        assert!(ws.map.lock().is_empty());
+        assert_eq!(ws.count.load(Ordering::Relaxed), 0);
         wm.end(tid);
+        assert_clean_state(&wm);
+    }
+
+    #[test]
+    fn timeout_of_one_waiter_preserves_wakeup_for_remaining_waiter() {
+        let wm = Arc::new(Watermark::new(1));
+        let tid = wm.begin();
+        let ws_idx = waiter_shard(tid);
+
+        let wm_clone = Arc::clone(&wm);
+        let long_waiter = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            assert!(
+                wm_clone.wait_for_end(tid, deadline),
+                "lost wakeup for {tid}"
+            );
+        });
+
+        while wm.waiters[ws_idx].0.count.load(Ordering::Acquire) == 0 {
+            thread::yield_now();
+        }
+        assert!(!wm.wait_for_end(tid, Instant::now() + Duration::from_millis(10)));
+        assert!(wm.waiters[ws_idx].0.map.lock().contains_key(&tid));
+
+        wm.end(tid);
+        long_waiter.join().unwrap();
+        assert_clean_state(&wm);
     }
 
     #[test]
@@ -258,7 +375,68 @@ mod tests {
                 wm.end(tid);
             });
         }
-        assert!(wm.waiters.lock().is_empty());
-        assert_eq!(wm.waiter_count.load(Ordering::Relaxed), 0);
+        assert_clean_state(&wm);
+    }
+
+    #[test]
+    fn stress_concurrent_wait_for_end_across_shards_with_timeouts_and_completions() {
+        const TXNS: usize = 160;
+        const WAITERS_PER_GROUP: usize = 6;
+
+        let wm = Arc::new(Watermark::new(1));
+        let tids: Vec<TxnId> = (0..TXNS).map(|_| wm.begin()).collect();
+        let tids = Arc::new(tids);
+        let start = Arc::new(Barrier::new(WAITERS_PER_GROUP * 2 + 2));
+
+        thread::scope(|s| {
+            // Waiters with long deadlines must observe every transaction ending.
+            for w in 0..WAITERS_PER_GROUP {
+                let wm = Arc::clone(&wm);
+                let tids = Arc::clone(&tids);
+                let start = Arc::clone(&start);
+                s.spawn(move || {
+                    start.wait();
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    for i in 0..TXNS {
+                        let tid = tids[(i + w * 13) % TXNS];
+                        assert!(wm.wait_for_end(tid, deadline), "lost wakeup for {tid}");
+                    }
+                });
+            }
+
+            // Waiters with short deadlines exercise concurrent timeouts and map cleanup.
+            for w in 0..WAITERS_PER_GROUP {
+                let wm = Arc::clone(&wm);
+                let tids = Arc::clone(&tids);
+                let start = Arc::clone(&start);
+                s.spawn(move || {
+                    start.wait();
+                    for i in 0..TXNS {
+                        let tid = tids[(i * 7 + w * 5) % TXNS];
+                        let _ = wm.wait_for_end(tid, Instant::now() + Duration::from_micros(50));
+                    }
+                });
+            }
+
+            // Two ender threads complete interleaved subsets across shards.
+            for parity in 0..2 {
+                let wm = Arc::clone(&wm);
+                let tids = Arc::clone(&tids);
+                let start = Arc::clone(&start);
+                s.spawn(move || {
+                    start.wait();
+                    for &tid in tids.iter().skip(parity).step_by(2) {
+                        if tid % 17 == 0 {
+                            thread::sleep(Duration::from_micros(200));
+                        }
+                        wm.end(tid);
+                    }
+                });
+            }
+        });
+
+        assert_eq!(wm.get(), wm.next());
+        assert_eq!(wm.get(), 1 + TXNS as u64);
+        assert_clean_state(&wm);
     }
 }
